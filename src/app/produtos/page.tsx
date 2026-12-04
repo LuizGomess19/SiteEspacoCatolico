@@ -187,19 +187,30 @@ export default function ProductsPage() {
           </div>
 
           {filteredProducts.length === 0 ? (
-            <div className="glass-card rounded-2xl p-12 text-center text-stone-600">
-              <p className="text-sm font-medium">Nenhum artigo encontrado com os filtros selecionados.</p>
-              <button
-                onClick={() => {
-                  setSelectedCategory('all');
-                  setSearch('');
-                  setPriceRange(500);
-                  setOnlyOffers(false);
-                }}
-                className="mt-4 text-xs text-[#6B4226] font-bold underline cursor-pointer"
-              >
-                Limpar todos os filtros
-              </button>
+            <div className="glass-card rounded-2xl p-12 text-center text-stone-600 space-y-3">
+              <p className="text-base font-serif font-bold text-[#3E2415]">
+                {allProducts.length === 0
+                  ? 'Nenhum produto cadastrado na loja ainda'
+                  : 'Nenhum artigo encontrado com os filtros selecionados.'}
+              </p>
+              <p className="text-xs text-stone-500 max-w-md mx-auto">
+                {allProducts.length === 0
+                  ? 'Acesse a conta de Administrador para adicionar os produtos oficiais com foto, título e preço.'
+                  : 'Tente limpar os filtros ou buscar por outro termo.'}
+              </p>
+              {allProducts.length > 0 && (
+                <button
+                  onClick={() => {
+                    setSelectedCategory('all');
+                    setSearch('');
+                    setPriceRange(500);
+                    setOnlyOffers(false);
+                  }}
+                  className="mt-2 text-xs text-[#6B4226] font-bold underline cursor-pointer"
+                >
+                  Limpar todos os filtros
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">

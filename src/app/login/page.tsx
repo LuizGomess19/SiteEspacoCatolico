@@ -378,13 +378,15 @@ export default function LoginPage() {
         {activeTab === 'login' && (
           <form onSubmit={handleLoginSubmit} className="space-y-4 text-left">
             <div>
-              <label className="block text-xs font-bold text-[#3E2415] mb-1.5">Seu E-mail</label>
+              <label className="block text-xs font-bold text-[#3E2415] mb-1.5">
+                Seu E-mail (ou usuário admin)
+              </label>
               <div className="relative">
                 <Mail className="w-4 h-4 text-[#6B4226] absolute left-3.5 top-3.5" />
                 <input
-                  type="email"
+                  type="text"
                   required
-                  placeholder="seu.email@exemplo.com"
+                  placeholder="seu.email@exemplo.com ou admin"
                   value={loginEmail}
                   onChange={(e) => setLoginEmail(e.target.value)}
                   className={inputClass}

@@ -229,6 +229,8 @@ export default function CheckoutPage() {
       address: { street, number, complement, district, city, state, cep },
       paymentMethod,
       subtotal,
+      discount,
+      couponCode: appliedCoupon || undefined,
       shipping,
       total,
       sicrediPayment: {

@@ -3,7 +3,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { demoStore, CATALOG_UPDATED_EVENT } from '@/lib/demo/service';
 import { Product, Category } from '@/types';
-import { useAuth } from '@/context/AuthContext';
+import { useAuth, CustomerOrder } from '@/context/AuthContext';
+import {
+  fetchAllStoreOrdersFromCloud,
+  updateStoreOrderInCloud,
+} from '@/lib/cloud/sync';
 import Link from 'next/link';
 import {
   Plus,
@@ -16,7 +20,6 @@ import {
   CheckCircle2,
   ShieldCheck,
   Lock,
-  RotateCcw,
   Upload,
   Pencil,
   Cloud,
@@ -25,6 +28,21 @@ import {
   Image as ImageIcon,
   ExternalLink,
   X,
+  ShoppingBag,
+  MapPin,
+  User as UserIcon,
+  Phone,
+  Mail,
+  Clock,
+  XCircle,
+  Copy,
+  Check,
+  RefreshCw,
+  Truck,
+  Package,
+  AlertCircle,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { createSicrediPayment } from '@/lib/sicredi/client';
 import { SicrediPaymentMethod, SicrediPaymentResponse } from '@/lib/sicredi/types';
@@ -32,11 +50,59 @@ import { SicrediPaymentResultCard } from '@/components/SicrediPaymentWidgets';
 
 const SICREDI_ADMIN_SETTINGS_KEY = 'santo_antonio_sicredi_admin_config';
 
+const ORDER_STATUS_META: Record<
+  CustomerOrder['status'],
+  { label: string; isPaid: boolean; badgeClass: string }
+> = {
+  awaiting_payment: {
+    label: 'NÃO PAGO (Aguardando Pagamento)',
+    isPaid: false,
+    badgeClass: 'bg-amber-100 border-amber-400 text-amber-900',
+  },
+  paid: {
+    label: 'PAGO (Pagamento Confirmado)',
+    isPaid: true,
+    badgeClass: 'bg-emerald-100 border-emerald-500 text-emerald-900',
+  },
+  preparing: {
+    label: 'PAGO • Em Preparação',
+    isPaid: true,
+    badgeClass: 'bg-blue-100 border-blue-400 text-blue-900',
+  },
+  shipped: {
+    label: 'PAGO • Enviado ao Cliente',
+    isPaid: true,
+    badgeClass: 'bg-indigo-100 border-indigo-400 text-indigo-900',
+  },
+  delivered: {
+    label: 'PAGO • Entregue',
+    isPaid: true,
+    badgeClass: 'bg-emerald-100 border-emerald-600 text-emerald-900',
+  },
+  cancelled: {
+    label: 'CANCELADO (Não Pago)',
+    isPaid: false,
+    badgeClass: 'bg-red-100 border-red-400 text-red-800',
+  },
+};
+
+function formatPaymentMethodLabel(method: CustomerOrder['paymentMethod']): string {
+  if (method === 'pix') return 'PIX Sicredi';
+  if (method === 'credit_card' || method === 'credit') return 'Cartão de Crédito';
+  if (method === 'debit_card') return 'Cartão de Débito';
+  if (method === 'boleto') return 'Boleto Híbrido (748)';
+  return method;
+}
+
 /**
  * Redimensiona e comprime uma imagem enviada do computador/celular para JPEG otimizado (~20-35KB),
  * permitindo salvar fotos reais diretamente no Cloud Firestore e carregar instantaneamente no site.
  */
-async function compressImageFileToDataUrl(file: File, maxSize = 520, quality = 0.78): Promise<string> {
+async function compressImageFileToDataUrl(
+  file: File,
+  maxSize = 520,
+  quality = 0.78
+): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Falha ao ler o arquivo de imagem.'));
@@ -65,7 +131,7 @@ async function compressImageFileToDataUrl(file: File, maxSize = 520, quality = 0
           reject(new Error('Não foi possível processar a imagem.'));
           return;
         }
-        ctx.fillStyle = '#FAF5EE';
+        ctx.fillStyle = '#FAF4EB';
         ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
         const dataUrl = canvas.toDataURL('image/jpeg', quality);
@@ -78,17 +144,35 @@ async function compressImageFileToDataUrl(file: File, maxSize = 520, quality = 0
 }
 
 export default function AdminPage() {
-  const { user, loading, isAdmin, elevateToAdmin } = useAuth();
-  const [tab, setTab] = useState<'products' | 'dashboard' | 'categories' | 'sicredi'>('products');
+  const { user, loading, isAdmin, loginWithEmail, elevateToAdmin, logout } = useAuth();
+  const [tab, setTab] = useState<'orders' | 'products' | 'dashboard' | 'sicredi' | 'categories'>(
+    'products'
+  );
 
-  const [productsList, setProductsList] = useState<Product[]>([]);
-  const [categoriesList] = useState<Category[]>(demoStore.getCategories());
-
+  // Login direto de Administrador na própria página /admin
+  const [adminLoginEmail, setAdminLoginEmail] = useState('admin@santoantonio.com');
+  const [adminLoginPassword, setAdminLoginPassword] = useState('');
+  const [showAdminPass, setShowAdminPass] = useState(false);
+  const [adminAuthLoading, setAdminAuthLoading] = useState(false);
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
   const [adminPinInput, setAdminPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
+
+  // Catálogo de Produtos (somente produtos reais)
+  const [productsList, setProductsList] = useState<Product[]>([]);
+  const [categoriesList] = useState<Category[]>(demoStore.getCategories());
   const [formFeedback, setFormFeedback] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [syncingCloud, setSyncingCloud] = useState(false);
+
+  // Vendas / Pedidos da Loja (sincronizados na nuvem)
+  const [storeOrders, setStoreOrders] = useState<CustomerOrder[]>([]);
+  const [loadingOrders, setLoadingOrders] = useState(false);
+  const [orderFilter, setOrderFilter] = useState<'all' | 'paid' | 'unpaid' | 'shipped' | 'cancelled'>('all');
+  const [orderSearch, setOrderSearch] = useState('');
+  const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
+  const [trackingDrafts, setTrackingDrafts] = useState<Record<string, string>>({});
+  const [copiedAddrId, setCopiedAddrId] = useState<string | null>(null);
 
   // Filtro e busca de produtos no Admin
   const [adminSearch, setAdminSearch] = useState('');
@@ -113,12 +197,12 @@ export default function AdminPage() {
   const [savingProduct, setSavingProduct] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Importação em Massa (Lista / Planilha)
+  // Importação em Massa
   const [showBulkModal, setShowBulkModal] = useState(false);
   const [bulkText, setBulkText] = useState('');
   const [importingBulk, setImportingBulk] = useState(false);
 
-  // Configurações das 3 APIs da Sicredi no Painel Admin
+  // Configurações das APIs da Sicredi no Painel Admin
   const [sicrediEnv, setSicrediEnv] = useState<'sandbox' | 'production'>('sandbox');
   const [pixChave, setPixChave] = useState('financeiro@espacocatolicosantoantonio.com.br');
   const [pixClientId, setPixClientId] = useState('');
@@ -132,9 +216,24 @@ export default function AdminPage() {
   const [ecommerceMerchantKey, setEcommerceMerchantKey] = useState('');
   const [savedSicrediMsg, setSavedSicrediMsg] = useState<string | null>(null);
 
-  // Simulador de Teste Rápido Sicredi no Painel Admin
+  // Simulador de Teste Rápido Sicredi
   const [testResult, setTestResult] = useState<SicrediPaymentResponse | null>(null);
   const [testingMethod, setTestingMethod] = useState(false);
+
+  const loadAllStoreOrders = async () => {
+    setLoadingOrders(true);
+    try {
+      const list = await fetchAllStoreOrdersFromCloud();
+      setStoreOrders(list);
+      const drafts: Record<string, string> = {};
+      for (const o of list) {
+        if (o.trackingCode) drafts[o.id] = o.trackingCode;
+      }
+      setTrackingDrafts((prev) => ({ ...drafts, ...prev }));
+    } finally {
+      setLoadingOrders(false);
+    }
+  };
 
   useEffect(() => {
     setProductsList(demoStore.getProducts());
@@ -170,83 +269,152 @@ export default function AdminPage() {
     };
   }, []);
 
+  useEffect(() => {
+    if (user && isAdmin) {
+      void loadAllStoreOrders();
+    }
+  }, [user, isAdmin]);
+
   if (loading) {
     return (
-      <div className="max-w-xl mx-auto px-4 py-20 text-center text-xs text-stone-500">
+      <div className="max-w-xl mx-auto px-4 py-20 text-center text-xs text-[#5C3824]">
         Verificando credenciais de administrador...
       </div>
     );
   }
 
-  // RBAC Security Gate: Restrict /admin to authenticated Admin accounts only
+  // =========================================================================
+  // TELA DE LOGIN DO ADMINISTRADOR (ACESSO DIRETO COM SENHA admin1234)
+  // =========================================================================
   if (!user || !isAdmin) {
+    const handleDirectAdminLogin = async (e: React.FormEvent) => {
+      e.preventDefault();
+      setAdminAuthError(null);
+      setAdminAuthLoading(true);
+      const res = await loginWithEmail(adminLoginEmail, adminLoginPassword, true, adminLoginPassword);
+      setAdminAuthLoading(false);
+      if (!res.ok) {
+        setAdminAuthError(res.error || 'Usuário ou senha de administrador inválidos.');
+      } else if (res.user?.role !== 'admin') {
+        setAdminAuthError('Esta conta não possui permissão de administrador.');
+      }
+    };
+
     const handleUnlockAdmin = async (e: React.FormEvent) => {
       e.preventDefault();
       setPinError(null);
       const res = await elevateToAdmin(adminPinInput);
       if (!res.ok) {
-        setPinError(res.error || 'Chave de Lojista inválida.');
+        setPinError(res.error || 'Senha/Chave de Administrador inválida.');
       }
     };
 
     return (
-      <div className="max-w-lg mx-auto px-4 py-16">
-        <div className="glass-card p-8 sm:p-10 rounded-3xl border border-[#7C5236]/30 text-center space-y-5">
-          <div className="w-16 h-16 rounded-full bg-[#EFE7DD] border border-[#7C5236]/30 text-[#3E2415] flex items-center justify-center mx-auto">
-            <Lock className="w-7 h-7" />
-          </div>
-          <div>
+      <div className="max-w-lg mx-auto px-4 py-14">
+        <div className="glass-card p-7 sm:p-10 rounded-3xl border-2 border-[#6B4226]/35 shadow-xl space-y-6">
+          <div className="text-center">
+            <div className="w-16 h-16 rounded-full bg-[#EFE2D0] border-2 border-[#6B4226]/40 text-[#3E2415] flex items-center justify-center mx-auto mb-3 shadow-sm">
+              <Lock className="w-7 h-7 text-[#6B4226]" />
+            </div>
             <span className="text-[11px] font-bold uppercase tracking-widest text-[#6B4226]">
-              Segurança RBAC Ativa
+              Painel Administrativo • Santo Antônio
             </span>
             <h1 className="text-2xl font-serif font-bold text-[#3E2415] mt-1">
-              Acesso Restrito ao Administrador
+              Acesso da Conta Admin
             </h1>
-            <p className="text-xs text-stone-600 mt-2 leading-relaxed">
-              Esta área é exclusiva para cadastrar produtos e gerenciar a loja{' '}
-              <strong>Santo Antônio</strong>.
+            <p className="text-xs text-[#5C3824] mt-1.5 leading-relaxed">
+              Entre com a conta de administrador para cadastrar produtos com foto, título e preço e
+              acompanhar todas as vendas, pagamentos e endereços de entrega.
             </p>
           </div>
 
-          {!user ? (
-            <div className="pt-2 space-y-3">
-              <Link
-                href="/login"
-                className="inline-flex items-center justify-center bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white px-7 py-3.5 rounded-full text-xs font-extrabold uppercase tracking-wider shadow-md"
-              >
-                Fazer Login como Administrador
-              </Link>
-              <p className="text-[11px] text-stone-500">
-                Na tela de login, marque a opção <strong>&ldquo;Acesso Lojista / Admin&rdquo;</strong> e informe a chave <code className="bg-[#F3E9DC] px-1.5 py-0.5 rounded font-bold text-[#3E2415]">SANTOANTONIO2026</code>.
-              </p>
+          {adminAuthError && (
+            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{adminAuthError}</span>
             </div>
-          ) : (
-            <form onSubmit={handleUnlockAdmin} className="space-y-3 text-left pt-2">
-              <label className="block text-xs font-bold text-[#3E2415]">
-                Digite a Chave de Segurança do Lojista para liberar seu acesso ({user.email}):
+          )}
+
+          <form onSubmit={handleDirectAdminLogin} className="space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-[#3E2415] mb-1">
+                Usuário / E-mail do Admin
               </label>
               <input
-                type="password"
+                type="text"
                 required
-                placeholder="Digite SANTOANTONIO2026"
-                value={adminPinInput}
-                onChange={(e) => setAdminPinInput(e.target.value)}
-                className="w-full bg-[#FAF5EE] border border-[#7C5236]/30 text-[#2C1A10] rounded-xl p-3 text-xs focus:outline-hidden focus:border-[#6B4226]"
+                placeholder="admin@santoantonio.com ou admin"
+                value={adminLoginEmail}
+                onChange={(e) => setAdminLoginEmail(e.target.value)}
+                className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/35 text-[#2C1A10] rounded-xl p-3 text-xs sm:text-sm focus:outline-hidden focus:border-[#6B4226]"
               />
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-[#3E2415] mb-1">
+                Senha do Administrador
+              </label>
+              <div className="relative">
+                <input
+                  type={showAdminPass ? 'text' : 'password'}
+                  required
+                  placeholder="Digite a senha do admin"
+                  value={adminLoginPassword}
+                  onChange={(e) => setAdminLoginPassword(e.target.value)}
+                  className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/35 text-[#2C1A10] rounded-xl p-3 pr-10 text-xs sm:text-sm focus:outline-hidden focus:border-[#6B4226]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAdminPass(!showAdminPass)}
+                  className="absolute right-3 top-3 text-stone-500 hover:text-[#3E2415] cursor-pointer"
+                >
+                  {showAdminPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={adminAuthLoading}
+              className="w-full bg-[#6B4226] hover:bg-[#3E2415] disabled:opacity-60 text-[#FAF4EB] font-extrabold py-3.5 rounded-xl text-xs uppercase tracking-wider shadow-md transition cursor-pointer"
+            >
+              {adminAuthLoading ? 'Entrando...' : 'Entrar no Painel Administrativo'}
+            </button>
+          </form>
+
+          {user && !isAdmin && (
+            <div className="pt-4 border-t border-[#8B5E3C]/20 space-y-3">
+              <p className="text-[11px] text-[#5C3824]">
+                Você está conectado como cliente (<strong>{user.email}</strong>). Você também pode
+                liberar sua conta atual digitando a senha/chave do lojista abaixo:
+              </p>
+              <form onSubmit={handleUnlockAdmin} className="flex gap-2">
+                <input
+                  type="password"
+                  required
+                  placeholder="Chave do lojista"
+                  value={adminPinInput}
+                  onChange={(e) => setAdminPinInput(e.target.value)}
+                  className="flex-1 bg-[#FAF4EB] border border-[#8B5E3C]/35 text-[#2C1A10] rounded-xl px-3 py-2 text-xs focus:outline-hidden focus:border-[#6B4226]"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-[#EFE2D0] hover:bg-[#6B4226] text-[#3E2415] hover:text-white border border-[#6B4226]/40 text-xs font-bold transition cursor-pointer"
+                >
+                  Liberar
+                </button>
+              </form>
               {pinError && <p className="text-xs text-red-600 font-semibold">{pinError}</p>}
-              <button
-                type="submit"
-                className="w-full bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white font-extrabold py-3.5 rounded-xl text-xs uppercase tracking-wider cursor-pointer"
-              >
-                Validar Chave e Acessar Painel de Produtos
-              </button>
-            </form>
+            </div>
           )}
         </div>
       </div>
     );
   }
 
+  // =========================================================================
+  // AÇÕES DE PRODUTOS
+  // =========================================================================
   const openNewProductForm = () => {
     setEditingProductId(null);
     setProdName('');
@@ -303,7 +471,7 @@ export default function AdminPage() {
     setFormError(null);
 
     if (!prodName.trim() || !prodPrice) {
-      setFormError('Preencha o nome e o preço do produto.');
+      setFormError('Preencha o título e o preço do produto.');
       return;
     }
 
@@ -323,7 +491,9 @@ export default function AdminPage() {
 
     const cleanImg = prodImageUrl.trim();
     if (cleanImg && !/^https:\/\//i.test(cleanImg) && !/^data:image\//i.test(cleanImg)) {
-      setFormError('Envie uma foto do seu computador/celular ou informe um link começando com https://');
+      setFormError(
+        'Envie uma foto do seu computador/celular ou informe um link começando com https://'
+      );
       return;
     }
 
@@ -352,10 +522,14 @@ export default function AdminPage() {
       promo_price: parsedPromo,
       stock: parsedStock,
       short_description: prodShortDesc.trim() || prodDesc.trim().slice(0, 120),
-      description: prodDesc.trim() || prodShortDesc.trim() || `${prodName.trim()} — artigo religioso selecionado com carinho pela loja Santo Antônio.`,
+      description:
+        prodDesc.trim() ||
+        prodShortDesc.trim() ||
+        `${prodName.trim()} — artigo religioso oficial da loja Santo Antônio.`,
       category_slug: prodCategory,
       material: prodMaterial.trim() || undefined,
-      variant_label: variantNames.length > 0 ? 'Opção / Tamanho' : existingProd?.variant_label || undefined,
+      variant_label:
+        variantNames.length > 0 ? 'Opção / Tamanho' : existingProd?.variant_label || undefined,
       variants:
         variantNames.length > 0
           ? variantNames.map((vName, idx) => ({
@@ -369,8 +543,8 @@ export default function AdminPage() {
       is_new: prodIsNew,
       is_demo: false,
       rating_avg: existingProd?.rating_avg || 5.0,
-      rating_count: existingProd?.rating_count || 12,
-      sales_count: existingProd?.sales_count || 15,
+      rating_count: existingProd?.rating_count || 1,
+      sales_count: existingProd?.sales_count || 0,
     };
 
     setSavingProduct(true);
@@ -381,8 +555,8 @@ export default function AdminPage() {
 
     setFormFeedback(
       editingProductId
-        ? `Produto "${productToSave.name}" atualizado e sincronizado na nuvem!`
-        : `Produto "${productToSave.name}" cadastrado e sincronizado na nuvem! Já está visível para seu cliente.`
+        ? `Produto "${productToSave.name}" atualizado e salvo na nuvem!`
+        : `Produto "${productToSave.name}" publicado na loja! Já está visível para seus clientes.`
     );
     setTimeout(() => setFormFeedback(null), 5000);
   };
@@ -434,7 +608,7 @@ export default function AdminPage() {
         is_new: true,
         is_demo: false,
         rating_avg: 5,
-        rating_count: 10,
+        rating_count: 1,
       });
     });
 
@@ -446,9 +620,7 @@ export default function AdminPage() {
     setImportingBulk(false);
     setBulkText('');
     setShowBulkModal(false);
-    setFormFeedback(
-      `${toImport.length} produto(s) importado(s) e sincronizado(s) na nuvem com sucesso!`
-    );
+    setFormFeedback(`${toImport.length} produto(s) importado(s) e publicado(s) na nuvem!`);
     setTimeout(() => setFormFeedback(null), 5000);
   };
 
@@ -457,10 +629,73 @@ export default function AdminPage() {
     const updated = await demoStore.syncFromCloud();
     setProductsList(updated);
     setSyncingCloud(false);
-    setFormFeedback('Catálogo sincronizado com o banco Firebase Cloud Firestore!');
+    setFormFeedback('Catálogo sincronizado com a nuvem Firebase!');
     setTimeout(() => setFormFeedback(null), 3500);
   };
 
+  const handleDeleteProduct = (id: string) => {
+    if (confirm('Tem certeza que deseja excluir este produto da loja?')) {
+      const updated = demoStore.deleteProduct(id);
+      setProductsList(updated);
+      setFormFeedback('Produto excluído e sincronizado na nuvem.');
+      setTimeout(() => setFormFeedback(null), 3500);
+    }
+  };
+
+  // =========================================================================
+  // AÇÕES DE PEDIDOS / VENDAS
+  // =========================================================================
+  const handleUpdateOrderStatus = async (
+    orderId: string,
+    newStatus: CustomerOrder['status']
+  ) => {
+    setUpdatingOrderId(orderId);
+    const updated = await updateStoreOrderInCloud(orderId, { status: newStatus });
+    if (updated) {
+      setStoreOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+      setFormFeedback(
+        `Status do pedido #${updated.orderNumber} atualizado para: ${ORDER_STATUS_META[newStatus].label}`
+      );
+      setTimeout(() => setFormFeedback(null), 4000);
+    }
+    setUpdatingOrderId(null);
+  };
+
+  const handleSaveTrackingCode = async (orderId: string) => {
+    const code = (trackingDrafts[orderId] || '').trim().toUpperCase();
+    setUpdatingOrderId(orderId);
+    const updated = await updateStoreOrderInCloud(orderId, {
+      trackingCode: code || undefined,
+      ...(code ? { status: 'shipped' as const } : {}),
+    });
+    if (updated) {
+      setStoreOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+      setFormFeedback(
+        code
+          ? `Código de rastreio ${code} salvo no pedido #${updated.orderNumber}!`
+          : `Código de rastreio atualizado no pedido #${updated.orderNumber}.`
+      );
+      setTimeout(() => setFormFeedback(null), 4000);
+    }
+    setUpdatingOrderId(null);
+  };
+
+  const handleCopyAddress = (order: CustomerOrder) => {
+    const full = `${order.customer.name}\n${order.address.street}, ${order.address.number}${
+      order.address.complement ? ` - ${order.address.complement}` : ''
+    }\n${order.address.district} - ${order.address.city}/${order.address.state}\nCEP: ${
+      order.address.cep
+    }\nTel: ${order.customer.phone || 'Não informado'} | CPF: ${order.customer.cpf || '-'}`;
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(full);
+    }
+    setCopiedAddrId(order.id);
+    setTimeout(() => setCopiedAddrId(null), 2500);
+  };
+
+  // =========================================================================
+  // CONFIGURAÇÃO & TESTE SICREDI
+  // =========================================================================
   const handleSaveSicrediConfig = (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -519,36 +754,49 @@ export default function AdminPage() {
     setTestingMethod(false);
   };
 
-  const handleDeleteProduct = (id: string) => {
-    if (confirm('Tem certeza que deseja excluir este produto do catálogo?')) {
-      const updated = demoStore.deleteProduct(id);
-      setProductsList(updated);
-      setFormFeedback('Produto removido e catálogo sincronizado na nuvem.');
-      setTimeout(() => setFormFeedback(null), 3500);
-    }
-  };
+  // =========================================================================
+  // MÉTRICAS REAIS DE VENDAS E FILTROS
+  // =========================================================================
+  const paidOrders = storeOrders.filter((o) =>
+    ['paid', 'preparing', 'shipped', 'delivered'].includes(o.status)
+  );
+  const unpaidOrders = storeOrders.filter((o) => o.status === 'awaiting_payment');
+  const totalPaidRevenue = paidOrders.reduce((acc, o) => acc + (Number(o.total) || 0), 0);
+  const totalPendingRevenue = unpaidOrders.reduce((acc, o) => acc + (Number(o.total) || 0), 0);
+  const totalUnitsSold = storeOrders
+    .filter((o) => o.status !== 'cancelled')
+    .reduce(
+      (acc, o) => acc + (o.items || []).reduce((s, item) => s + (Number(item.quantity) || 1), 0),
+      0
+    );
 
-  const removeDemoProducts = () => {
-    if (
-      confirm(
-        'Deseja ocultar todos os produtos de exemplo para deixar apenas os produtos reais que você cadastrar para o cliente?'
-      )
-    ) {
-      const updated = demoStore.removeDemoProducts();
-      setProductsList(updated);
-      setFormFeedback(
-        'Produtos de exemplo removidos! Agora apenas os produtos cadastrados por você aparecerão na loja.'
-      );
-      setTimeout(() => setFormFeedback(null), 5000);
+  const filteredOrders = storeOrders.filter((o) => {
+    if (orderFilter === 'paid' && !['paid', 'preparing', 'shipped', 'delivered'].includes(o.status)) {
+      return false;
     }
-  };
-
-  const restoreCatalog = () => {
-    const updated = demoStore.restoreDemoProducts();
-    setProductsList(updated);
-    setFormFeedback('Catálogo padrão de demonstração restaurado!');
-    setTimeout(() => setFormFeedback(null), 4000);
-  };
+    if (orderFilter === 'unpaid' && o.status !== 'awaiting_payment') {
+      return false;
+    }
+    if (orderFilter === 'shipped' && !['preparing', 'shipped', 'delivered'].includes(o.status)) {
+      return false;
+    }
+    if (orderFilter === 'cancelled' && o.status !== 'cancelled') {
+      return false;
+    }
+    if (orderSearch.trim()) {
+      const q = orderSearch.toLowerCase();
+      const hitOrder =
+        o.orderNumber.toLowerCase().includes(q) ||
+        o.customer.name.toLowerCase().includes(q) ||
+        o.customer.email.toLowerCase().includes(q) ||
+        (o.customer.cpf || '').toLowerCase().includes(q) ||
+        (o.customer.phone || '').toLowerCase().includes(q) ||
+        (o.address.city || '').toLowerCase().includes(q) ||
+        o.items.some((i) => i.productName.toLowerCase().includes(q));
+      if (!hitOrder) return false;
+    }
+    return true;
+  });
 
   const filteredAdminProducts = productsList.filter((p) => {
     const matchesCat =
@@ -562,43 +810,55 @@ export default function AdminPage() {
   });
 
   const inputClass =
-    'w-full bg-[#FAF5EE] border border-[#7C5236]/30 text-[#2C1A10] rounded-xl p-2.5 text-xs focus:outline-hidden focus:border-[#6B4226]';
+    'w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl p-2.5 text-xs focus:outline-hidden focus:border-[#6B4226]';
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-10">
       {/* Cabeçalho do Painel Admin */}
-      <div className="glass-card rounded-2xl p-6 mb-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4 border border-[#7C5236]/25">
+      <div className="glass-card rounded-2xl p-6 mb-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4 border border-[#8B5E3C]/30">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold tracking-[0.28em] text-[#6B4226] uppercase flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#7C5236]" /> Painel do Lojista • Santo Antônio
+            <span className="text-xs font-bold tracking-[0.26em] text-[#6B4226] uppercase flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-[#6B4226]" /> Painel Admin • Santo Antônio
             </span>
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#F3E9DC] border border-[#C8A98E] text-[10px] font-bold text-[#3E2415]">
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#EFE2D0] border border-[#6B4226]/35 text-[10px] font-bold text-[#3E2415]">
               <Cloud className="w-3 h-3 text-[#6B4226]" />
-              {syncingCloud
-                ? 'Sincronizando com a Nuvem...'
-                : 'Sincronizado na Nuvem (Visível p/ Cliente)'}
+              {syncingCloud ? 'Sincronizando Nuvem...' : 'Conectado na Nuvem'}
             </span>
           </div>
           <h1 className="text-2xl sm:text-4xl font-serif font-bold text-sacred-shimmer mt-1">
-            Gestão de Produtos e Pagamentos
+            Administração da Loja
           </h1>
+          <p className="text-xs text-[#5C3824] mt-0.5">
+            Conectado como <strong>{user.email}</strong> •{' '}
+            <button
+              type="button"
+              onClick={logout}
+              className="text-red-700 hover:underline font-bold cursor-pointer"
+            >
+              Sair da Conta Admin
+            </button>
+          </p>
         </div>
 
         <div className="flex flex-wrap gap-2">
           {[
             { id: 'products', label: `📦 Produtos (${productsList.length})` },
+            { id: 'orders', label: `🛒 Vendas / Pedidos (${storeOrders.length})` },
             { id: 'dashboard', label: 'Visão Geral' },
-            { id: 'sicredi', label: 'Pagamentos Sicredi (748)' },
+            { id: 'sicredi', label: 'Sicredi (748)' },
             { id: 'categories', label: 'Categorias' },
           ].map((t) => (
             <button
               key={t.id}
-              onClick={() => setTab(t.id as typeof tab)}
+              onClick={() => {
+                setTab(t.id as typeof tab);
+                if (t.id === 'orders') void loadAllStoreOrders();
+              }}
               className={`px-4 py-2.5 rounded-full text-xs font-bold uppercase tracking-wider transition cursor-pointer ${
                 tab === t.id
-                  ? 'bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white shadow-sm'
-                  : 'bg-[#FAF5EE] border border-[#7C5236]/25 text-[#3E2415] hover:bg-[#F3E9DC]'
+                  ? 'bg-[#6B4226] text-[#FAF4EB] shadow-sm'
+                  : 'bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] hover:bg-[#EFE2D0]'
               }`}
             >
               {t.label}
@@ -608,7 +868,7 @@ export default function AdminPage() {
       </div>
 
       {formFeedback && (
-        <div className="mb-6 p-4 rounded-2xl bg-[#F3E9DC] border-2 border-[#6B4226] text-[#3E2415] text-xs font-bold flex items-center justify-between gap-3 shadow-sm">
+        <div className="mb-6 p-4 rounded-2xl bg-[#EFE2D0] border-2 border-[#6B4226] text-[#3E2415] text-xs font-bold flex items-center justify-between gap-3 shadow-sm">
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-[#6B4226] shrink-0" />
             <span>{formFeedback}</span>
@@ -624,20 +884,436 @@ export default function AdminPage() {
       )}
 
       {/* =====================================================================
-          ABA 1: GERENCIADOR COMPLETO DE PRODUTOS (COM UPLOAD DE FOTO E NUVEM)
+          ABA 1: PAINEL DE VENDAS E PEDIDOS REALIZADOS (PAGO/NÃO PAGO, ENDEREÇO E DADOS DO CLIENTE)
+      ===================================================================== */}
+      {tab === 'orders' && (
+        <div className="space-y-6">
+          {/* Cards de Resumo Real de Vendas */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="glass-card p-5 rounded-2xl border border-[#8B5E3C]/30">
+              <span className="text-xs font-semibold text-[#5C3824]">Total de Pedidos</span>
+              <div className="text-3xl font-extrabold text-[#3E2415] mt-1">
+                {storeOrders.length}
+              </div>
+              <span className="text-[11px] text-[#6B4226] font-bold mt-1 block">
+                {totalUnitsSold} unidade(s) vendida(s)
+              </span>
+            </div>
+
+            <div className="glass-card p-5 rounded-2xl border-2 border-emerald-500/40 bg-emerald-50/40">
+              <span className="text-xs font-bold text-emerald-800 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" /> Pedidos PAGOS
+              </span>
+              <div className="text-3xl font-extrabold text-emerald-900 mt-1">
+                {paidOrders.length}
+              </div>
+              <span className="text-[11px] text-emerald-800 font-bold mt-1 block">
+                Recebido: R$ {totalPaidRevenue.toFixed(2).replace('.', ',')}
+              </span>
+            </div>
+
+            <div className="glass-card p-5 rounded-2xl border-2 border-amber-400/50 bg-amber-50/40">
+              <span className="text-xs font-bold text-amber-900 flex items-center gap-1.5">
+                <Clock className="w-4 h-4" /> NÃO PAGOS (Aguardando)
+              </span>
+              <div className="text-3xl font-extrabold text-amber-900 mt-1">
+                {unpaidOrders.length}
+              </div>
+              <span className="text-[11px] text-amber-800 font-bold mt-1 block">
+                Pendente: R$ {totalPendingRevenue.toFixed(2).replace('.', ',')}
+              </span>
+            </div>
+
+            <div className="glass-card p-5 rounded-2xl border border-[#8B5E3C]/30 flex flex-col justify-between">
+              <div>
+                <span className="text-xs font-semibold text-[#5C3824]">Sincronização Nuvem</span>
+                <p className="text-[11px] text-[#5C3824] mt-1">
+                  Clique abaixo para buscar novas compras feitas agora pelos clientes.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={loadAllStoreOrders}
+                disabled={loadingOrders}
+                className="mt-3 w-full bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] text-xs font-extrabold py-2.5 px-4 rounded-xl flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loadingOrders ? 'animate-spin' : ''}`} />
+                {loadingOrders ? 'Atualizando...' : 'Atualizar Pedidos'}
+              </button>
+            </div>
+          </div>
+
+          {/* Barra de Filtros e Busca de Pedidos */}
+          <div className="glass-card p-4 rounded-2xl border border-[#8B5E3C]/25 flex flex-col lg:flex-row items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+              {[
+                { id: 'all', label: `Todos (${storeOrders.length})` },
+                { id: 'paid', label: `✅ Pagos (${paidOrders.length})` },
+                { id: 'unpaid', label: `⏳ Não Pagos (${unpaidOrders.length})` },
+                { id: 'shipped', label: '📦 Em Preparo / Enviados' },
+                { id: 'cancelled', label: '❌ Cancelados' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setOrderFilter(f.id as typeof orderFilter)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                    orderFilter === f.id
+                      ? 'bg-[#6B4226] text-[#FAF4EB]'
+                      : 'bg-[#FAF4EB] text-[#3E2415] border border-[#8B5E3C]/25 hover:bg-[#EFE2D0]'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full lg:w-80">
+              <input
+                type="text"
+                placeholder="Buscar por cliente, CPF, e-mail, produto ou #pedido..."
+                value={orderSearch}
+                onChange={(e) => setOrderSearch(e.target.value)}
+                className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl py-2 pl-3.5 pr-9 text-xs focus:outline-hidden focus:border-[#6B4226]"
+              />
+              <Search className="w-4 h-4 text-[#6B4226] absolute right-3 top-2.5" />
+            </div>
+          </div>
+
+          {/* Lista Completa de Pedidos Vendidos */}
+          {loadingOrders && storeOrders.length === 0 ? (
+            <div className="glass-card rounded-2xl p-12 text-center text-xs text-[#5C3824]">
+              Carregando vendas e pedidos da nuvem...
+            </div>
+          ) : filteredOrders.length === 0 ? (
+            <div className="glass-card rounded-3xl p-12 text-center border border-[#8B5E3C]/25 space-y-2">
+              <ShoppingBag className="w-10 h-10 text-[#6B4226]/60 mx-auto" />
+              <h3 className="font-serif font-bold text-lg text-[#3E2415]">
+                {storeOrders.length === 0
+                  ? 'Nenhuma venda registrada ainda'
+                  : 'Nenhum pedido encontrado com este filtro'}
+              </h3>
+              <p className="text-xs text-[#5C3824] max-w-md mx-auto">
+                {storeOrders.length === 0
+                  ? 'Assim que um cliente finalizar uma compra no site (via PIX, Cartão ou Boleto), o pedido aparecerá automaticamente aqui com o status de pagamento, dados do cliente e endereço completo para entrega.'
+                  : 'Altere o filtro acima ou limpe a busca para ver todos os pedidos.'}
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {filteredOrders.map((order) => {
+                const meta =
+                  ORDER_STATUS_META[order.status] || ORDER_STATUS_META.awaiting_payment;
+                const cleanWhatsapp = (order.customer.phone || '').replace(/\D/g, '');
+                const isUpdating = updatingOrderId === order.id;
+
+                return (
+                  <div
+                    key={order.id}
+                    className="glass-card rounded-3xl border-2 border-[#8B5E3C]/30 overflow-hidden shadow-md"
+                  >
+                    {/* Topo do Pedido: Número, Data, Pagamento (PAGO / NÃO PAGO) e Valor Total */}
+                    <div className="bg-[#EFE2D0]/80 px-5 sm:px-6 py-4 border-b border-[#8B5E3C]/25 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span className="font-mono font-extrabold text-sm sm:text-base text-[#3E2415] bg-[#FAF4EB] px-3 py-1 rounded-xl border border-[#6B4226]/30">
+                          #{order.orderNumber}
+                        </span>
+                        <span className="text-xs text-[#5C3824] font-semibold">
+                          📅 {order.createdAt}
+                        </span>
+                        <span className="text-xs font-bold text-[#6B4226] bg-[#FAF4EB] px-2.5 py-1 rounded-lg border border-[#8B5E3C]/25">
+                          💳 {formatPaymentMethodLabel(order.paymentMethod)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <span
+                          className={`px-3.5 py-1.5 rounded-full text-xs font-extrabold border flex items-center gap-1.5 ${meta.badgeClass}`}
+                        >
+                          {meta.isPaid ? (
+                            <CheckCircle2 className="w-4 h-4" />
+                          ) : order.status === 'cancelled' ? (
+                            <XCircle className="w-4 h-4" />
+                          ) : (
+                            <Clock className="w-4 h-4" />
+                          )}
+                          {meta.label}
+                        </span>
+
+                        <span className="text-base sm:text-lg font-extrabold text-[#3E2415]">
+                          R$ {Number(order.total || 0).toFixed(2).replace('.', ',')}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Corpo do Pedido em 3 Blocos: Produtos Vendidos | Dados do Cliente | Endereço de Entrega */}
+                    <div className="p-5 sm:p-6 grid grid-cols-1 lg:grid-cols-3 gap-6 text-xs">
+                      {/* Bloco 1: Produtos Vendidos */}
+                      <div className="space-y-3">
+                        <h4 className="font-serif font-bold text-sm text-[#3E2415] flex items-center gap-1.5 border-b border-[#8B5E3C]/20 pb-2">
+                          <Package className="w-4 h-4 text-[#6B4226]" /> Produtos Vendidos (
+                          {order.items.length})
+                        </h4>
+                        <div className="space-y-2">
+                          {order.items.map((item, idx) => (
+                            <div
+                              key={idx}
+                              className="p-3 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/20 flex justify-between items-start gap-2"
+                            >
+                              <div>
+                                <div className="font-bold text-[#3E2415]">
+                                  {item.quantity}x {item.productName}
+                                </div>
+                                {item.variantName && (
+                                  <span className="text-[11px] text-[#6B4226] font-semibold block">
+                                    Opção: {item.variantName}
+                                  </span>
+                                )}
+                                <span className="text-[11px] text-[#5C3824]">
+                                  R$ {Number(item.price).toFixed(2).replace('.', ',')} un.
+                                </span>
+                              </div>
+                              <strong className="text-[#3E2415] whitespace-nowrap">
+                                R${' '}
+                                {(Number(item.price) * Number(item.quantity))
+                                  .toFixed(2)
+                                  .replace('.', ',')}
+                              </strong>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="pt-2 border-t border-[#8B5E3C]/15 space-y-1 text-[11px] text-[#5C3824]">
+                          <div className="flex justify-between">
+                            <span>Subtotal:</span>
+                            <span>
+                              R$ {Number(order.subtotal || 0).toFixed(2).replace('.', ',')}
+                            </span>
+                          </div>
+                          {order.discount && order.discount > 0 ? (
+                            <div className="flex justify-between text-[#6B4226] font-bold">
+                              <span>Desconto ({order.couponCode || 'Cupom'}):</span>
+                              <span>
+                                - R$ {Number(order.discount).toFixed(2).replace('.', ',')}
+                              </span>
+                            </div>
+                          ) : null}
+                          <div className="flex justify-between">
+                            <span>Frete:</span>
+                            <span>
+                              {order.shipping === 0
+                                ? 'GRÁTIS'
+                                : `R$ ${Number(order.shipping || 0).toFixed(2).replace('.', ',')}`}
+                            </span>
+                          </div>
+                          <div className="flex justify-between font-extrabold text-[#3E2415] text-xs pt-1">
+                            <span>Total do Pedido:</span>
+                            <span>R$ {Number(order.total || 0).toFixed(2).replace('.', ',')}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Bloco 2: Dados do Cliente */}
+                      <div className="space-y-3">
+                        <h4 className="font-serif font-bold text-sm text-[#3E2415] flex items-center gap-1.5 border-b border-[#8B5E3C]/20 pb-2">
+                          <UserIcon className="w-4 h-4 text-[#6B4226]" /> Dados do Cliente
+                        </h4>
+                        <div className="p-4 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/20 space-y-2.5 text-[#3E2415]">
+                          <div>
+                            <span className="text-[10px] uppercase font-bold text-[#6B4226] block">
+                              Nome Completo
+                            </span>
+                            <strong className="text-sm">{order.customer.name}</strong>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <Mail className="w-3.5 h-3.5 text-[#6B4226] shrink-0" />
+                            <span className="break-all">{order.customer.email}</span>
+                          </div>
+                          <div>
+                            <span className="text-[10px] uppercase font-bold text-[#6B4226] block">
+                              CPF / CNPJ
+                            </span>
+                            <strong className="font-mono">
+                              {order.customer.cpf || 'Não informado'}
+                            </strong>
+                          </div>
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <div className="flex items-center gap-1.5">
+                              <Phone className="w-3.5 h-3.5 text-[#6B4226] shrink-0" />
+                              <strong className="font-mono">
+                                {order.customer.phone || 'Não informado'}
+                              </strong>
+                            </div>
+                            {cleanWhatsapp.length >= 10 && (
+                              <a
+                                href={`https://wa.me/55${cleanWhatsapp}?text=${encodeURIComponent(
+                                  `Olá ${order.customer.name}! Aqui é da loja Santo Antônio sobre o seu pedido #${order.orderNumber}.`
+                                )}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-2.5 py-1 rounded-lg bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] text-[10px] font-bold transition"
+                              >
+                                Abrir WhatsApp
+                              </a>
+                            )}
+                          </div>
+                        </div>
+
+                        {order.sicrediPayment?.transactionId && (
+                          <div className="text-[11px] text-[#5C3824] bg-[#FAF4EB] px-3 py-2 rounded-xl border border-[#8B5E3C]/15 font-mono break-all">
+                            <strong className="text-[#3E2415]">ID Transação Sicredi:</strong>{' '}
+                            {order.sicrediPayment.transactionId}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Bloco 3: Endereço de Entrega */}
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between border-b border-[#8B5E3C]/20 pb-2">
+                          <h4 className="font-serif font-bold text-sm text-[#3E2415] flex items-center gap-1.5">
+                            <MapPin className="w-4 h-4 text-[#6B4226]" /> Endereço de Entrega
+                          </h4>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyAddress(order)}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-[#6B4226] hover:text-[#3E2415] cursor-pointer"
+                          >
+                            {copiedAddrId === order.id ? (
+                              <>
+                                <Check className="w-3.5 h-3.5" /> Copiado!
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" /> Copiar
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="p-4 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/20 space-y-1.5 text-[#3E2415] leading-relaxed">
+                          <p className="font-bold text-sm">
+                            {order.address.street}, {order.address.number}
+                          </p>
+                          {order.address.complement && (
+                            <p className="text-[#5C3824]">
+                              Complemento: <strong>{order.address.complement}</strong>
+                            </p>
+                          )}
+                          <p>
+                            Bairro: <strong>{order.address.district}</strong>
+                          </p>
+                          <p>
+                            Cidade/UF:{' '}
+                            <strong>
+                              {order.address.city} / {order.address.state}
+                            </strong>
+                          </p>
+                          <p className="font-mono font-bold text-[#6B4226] pt-1">
+                            CEP: {order.address.cep}
+                          </p>
+                        </div>
+
+                        {/* Código de Rastreio */}
+                        <div className="space-y-1.5 pt-1">
+                          <label className="text-[11px] font-bold text-[#3E2415] flex items-center gap-1">
+                            <Truck className="w-3.5 h-3.5 text-[#6B4226]" /> Código de Rastreio
+                            (Correios / Transportadora)
+                          </label>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              placeholder="Ex: BR123456789BR"
+                              value={trackingDrafts[order.id] ?? order.trackingCode ?? ''}
+                              onChange={(e) =>
+                                setTrackingDrafts((prev) => ({
+                                  ...prev,
+                                  [order.id]: e.target.value,
+                                }))
+                              }
+                              className="flex-1 bg-white border border-[#8B5E3C]/30 rounded-xl px-3 py-2 text-xs font-mono uppercase focus:outline-hidden focus:border-[#6B4226]"
+                            />
+                            <button
+                              type="button"
+                              disabled={isUpdating}
+                              onClick={() => handleSaveTrackingCode(order.id)}
+                              className="px-3.5 py-2 rounded-xl bg-[#EFE2D0] hover:bg-[#6B4226] text-[#3E2415] hover:text-white border border-[#6B4226]/35 text-[11px] font-bold transition cursor-pointer"
+                            >
+                              Salvar
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Rodapé de Ações do Admin no Pedido */}
+                    <div className="bg-[#FAF4EB] px-5 sm:px-6 py-3.5 border-t border-[#8B5E3C]/20 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {!meta.isPaid ? (
+                          <button
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => handleUpdateOrderStatus(order.id, 'paid')}
+                            className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold flex items-center gap-1.5 transition cursor-pointer shadow-xs"
+                          >
+                            <CheckCircle2 className="w-4 h-4" /> Confirmar que JÁ FOI PAGO
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isUpdating}
+                            onClick={() => handleUpdateOrderStatus(order.id, 'awaiting_payment')}
+                            className="px-3.5 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-400 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
+                          >
+                            <Clock className="w-3.5 h-3.5" /> Marcar como Não Pago
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span className="text-[11px] font-bold text-[#5C3824]">
+                          Alterar Status:
+                        </span>
+                        <select
+                          disabled={isUpdating}
+                          value={order.status}
+                          onChange={(e) =>
+                            handleUpdateOrderStatus(
+                              order.id,
+                              e.target.value as CustomerOrder['status']
+                            )
+                          }
+                          className="bg-white border border-[#8B5E3C]/35 text-[#3E2415] rounded-xl px-3 py-2 text-xs font-bold focus:outline-hidden focus:border-[#6B4226]"
+                        >
+                          <option value="awaiting_payment">⏳ Não Pago (Aguardando)</option>
+                          <option value="paid">✅ Pago</option>
+                          <option value="preparing">📦 Em Preparação</option>
+                          <option value="shipped">🚚 Enviado</option>
+                          <option value="delivered">🎉 Entregue</option>
+                          <option value="cancelled">❌ Cancelado</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* =====================================================================
+          ABA 2: GERENCIADOR DE PRODUTOS (COM FOTO, TÍTULO, PREÇO E NUVEM)
       ===================================================================== */}
       {tab === 'products' && (
         <div className="space-y-6">
-          {/* Barra de Ações Rápidas para Cadastrar Produtos para o Cliente */}
-          <div className="glass-card p-5 sm:p-6 rounded-2xl border border-[#7C5236]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="glass-card p-5 sm:p-6 rounded-2xl border border-[#8B5E3C]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="space-y-1">
               <h2 className="font-serif font-bold text-lg sm:text-xl text-[#3E2415]">
-                Catálogo de Produtos da Loja ({productsList.length} itens)
+                Produtos Oficiais da Loja ({productsList.length} cadastrados)
               </h2>
-              <p className="text-xs text-stone-600">
-                Tudo o que você cadastrar, editar ou enviar foto aqui fica salvo automaticamente na{' '}
-                <strong>Nuvem (Firebase Cloud Firestore)</strong> e aparece na hora no celular ou
-                computador do seu cliente.
+              <p className="text-xs text-[#5C3824]">
+                Adicione produtos com <strong>foto, título e preço</strong>. Tudo fica salvo na
+                nuvem e aparece imediatamente no site para os clientes comprarem.
               </p>
             </div>
 
@@ -645,53 +1321,50 @@ export default function AdminPage() {
               <button
                 type="button"
                 onClick={openNewProductForm}
-                className="bg-gradient-to-r from-[#6B4226] to-[#3E2415] hover:brightness-110 text-white text-xs font-extrabold px-5 py-3 rounded-xl flex items-center gap-2 transition cursor-pointer shadow-md"
+                className="bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] text-xs font-extrabold px-5 py-3 rounded-xl flex items-center gap-2 transition cursor-pointer shadow-md"
               >
-                <Plus className="w-4 h-4" /> Cadastrar Novo Produto
+                <Plus className="w-4 h-4" /> Adicionar Produto
               </button>
 
               <button
                 type="button"
                 onClick={() => setShowBulkModal(!showBulkModal)}
-                className="bg-[#F3E9DC] hover:bg-[#E6D2B5] text-[#3E2415] border border-[#7C5236]/30 text-xs font-bold px-4 py-3 rounded-xl flex items-center gap-2 transition cursor-pointer"
+                className="bg-[#EFE2D0] hover:bg-[#E6D3BC] text-[#3E2415] border border-[#6B4226]/35 text-xs font-bold px-4 py-3 rounded-xl flex items-center gap-2 transition cursor-pointer"
               >
-                <FileSpreadsheet className="w-4 h-4 text-[#6B4226]" /> Importar Vários de Uma Vez
+                <FileSpreadsheet className="w-4 h-4 text-[#6B4226]" /> Importar Vários
               </button>
 
               <button
                 type="button"
                 onClick={handleManualCloudSync}
                 disabled={syncingCloud}
-                className="bg-[#FAF5EE] hover:bg-[#F3E9DC] text-[#6B4226] border border-[#7C5236]/25 text-xs font-bold px-3.5 py-3 rounded-xl flex items-center gap-1.5 transition cursor-pointer"
-                title="Atualizar catálogo com a nuvem"
+                className="bg-[#FAF4EB] hover:bg-[#EFE2D0] text-[#6B4226] border border-[#8B5E3C]/30 text-xs font-bold px-3.5 py-3 rounded-xl flex items-center gap-1.5 transition cursor-pointer"
               >
                 <Cloud className="w-4 h-4" />
-                <span>{syncingCloud ? 'Sincronizando...' : 'Sincronizar Nuvem'}</span>
+                <span>{syncingCloud ? 'Sincronizando...' : 'Sincronizar'}</span>
               </button>
             </div>
           </div>
 
-          {/* Modal / Painel de Cadastro ou Edição de Produto (com Upload de Foto) */}
+          {/* Formulário de Cadastro / Edição de Produto */}
           {showProductModal && (
             <form
               onSubmit={handleSaveProduct}
               className="glass-card p-6 sm:p-8 rounded-3xl border-2 border-[#6B4226] space-y-5 shadow-xl"
             >
-              <div className="flex items-center justify-between border-b border-[#7C5236]/20 pb-3">
+              <div className="flex items-center justify-between border-b border-[#8B5E3C]/20 pb-3">
                 <div>
                   <span className="text-[11px] font-bold uppercase tracking-widest text-[#6B4226]">
-                    {editingProductId ? 'Editando Produto Existente' : 'Novo Produto na Nuvem'}
+                    {editingProductId ? 'Editando Produto' : 'Novo Produto na Loja'}
                   </span>
                   <h3 className="font-serif font-bold text-lg sm:text-xl text-[#3E2415]">
-                    {editingProductId
-                      ? `Editar: ${prodName}`
-                      : 'Cadastrar Produto para o Cliente'}
+                    {editingProductId ? `Editar: ${prodName}` : 'Adicionar Novo Produto'}
                   </h3>
                 </div>
                 <button
                   type="button"
                   onClick={() => setShowProductModal(false)}
-                  className="p-2 rounded-full hover:bg-[#F3E9DC] text-stone-500 hover:text-[#3E2415] cursor-pointer"
+                  className="p-2 rounded-full hover:bg-[#EFE2D0] text-stone-500 hover:text-[#3E2415] cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -704,13 +1377,13 @@ export default function AdminPage() {
               )}
 
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-                {/* Coluna 1: Foto do Produto (Upload do PC/Celular ou Link) */}
+                {/* Foto do Produto */}
                 <div className="lg:col-span-1 space-y-3">
                   <label className="block text-xs font-bold text-[#3E2415]">
-                    Foto do Produto (Do Computador/Celular ou Link)
+                    Foto do Produto (Celular, Computador ou Link)
                   </label>
 
-                  <div className="aspect-square rounded-2xl border-2 border-dashed border-[#C8A98E] bg-[#FAF5EE] flex flex-col items-center justify-center p-4 text-center relative overflow-hidden">
+                  <div className="aspect-square rounded-2xl border-2 border-dashed border-[#8B5E3C]/50 bg-[#FAF4EB] flex flex-col items-center justify-center p-4 text-center relative overflow-hidden">
                     {prodImageUrl ? (
                       <>
                         <img
@@ -728,14 +1401,12 @@ export default function AdminPage() {
                       </>
                     ) : (
                       <div className="space-y-2">
-                        <div className="w-14 h-14 rounded-full bg-[#F3E9DC] text-[#6B4226] flex items-center justify-center mx-auto">
+                        <div className="w-14 h-14 rounded-full bg-[#EFE2D0] text-[#6B4226] flex items-center justify-center mx-auto">
                           <ImageIcon className="w-7 h-7" />
                         </div>
-                        <p className="text-xs font-bold text-[#3E2415]">
-                          Nenhuma foto selecionada
-                        </p>
-                        <p className="text-[11px] text-stone-500 max-w-[200px]">
-                          Envie uma foto direto do seu computador ou celular abaixo
+                        <p className="text-xs font-bold text-[#3E2415]">Selecione a foto aqui</p>
+                        <p className="text-[11px] text-[#5C3824] max-w-[200px]">
+                          Clique no botão abaixo para escolher a imagem do produto
                         </p>
                       </div>
                     )}
@@ -753,16 +1424,16 @@ export default function AdminPage() {
                     type="button"
                     disabled={uploadingPhoto}
                     onClick={() => fileInputRef.current?.click()}
-                    className="w-full bg-[#F3E9DC] hover:bg-[#E6D2B5] text-[#3E2415] border border-[#7C5236]/30 font-extrabold py-2.5 px-4 rounded-xl text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                    className="w-full bg-[#EFE2D0] hover:bg-[#E6D3BC] text-[#3E2415] border border-[#6B4226]/40 font-extrabold py-2.5 px-4 rounded-xl text-xs flex items-center justify-center gap-2 transition cursor-pointer"
                   >
                     <Upload className="w-4 h-4 text-[#6B4226]" />
                     {uploadingPhoto
-                      ? 'Otimizando Foto...'
+                      ? 'Processando Foto...'
                       : 'Enviar Foto do Computador / Celular'}
                   </button>
 
                   <div>
-                    <label className="block text-[11px] font-semibold text-stone-600 mb-1">
+                    <label className="block text-[11px] font-semibold text-[#5C3824] mb-1">
                       Ou cole o link HTTPS da imagem (opcional):
                     </label>
                     <input
@@ -775,12 +1446,12 @@ export default function AdminPage() {
                   </div>
                 </div>
 
-                {/* Colunas 2 e 3: Dados do Produto */}
+                {/* Título, Preço e Detalhes */}
                 <div className="lg:col-span-2 space-y-4">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="sm:col-span-2">
                       <label className="block text-xs font-bold text-[#3E2415] mb-1">
-                        Nome do Produto *
+                        Título / Nome do Produto *
                       </label>
                       <input
                         type="text"
@@ -794,7 +1465,7 @@ export default function AdminPage() {
 
                     <div>
                       <label className="block text-xs font-bold text-[#3E2415] mb-1">
-                        Preço de Venda (R$) *
+                        Preço (R$) *
                       </label>
                       <input
                         type="number"
@@ -809,12 +1480,12 @@ export default function AdminPage() {
 
                     <div>
                       <label className="block text-xs font-bold text-[#3E2415] mb-1">
-                        Preço Promocional / Oferta (R$ - Opcional)
+                        Preço Promocional / Oferta (Opcional)
                       </label>
                       <input
                         type="number"
                         step="0.01"
-                        placeholder="Ex: 99.90 (deixe vazio se não estiver em oferta)"
+                        placeholder="Ex: 99.90"
                         value={prodPromoPrice}
                         onChange={(e) => setProdPromoPrice(e.target.value)}
                         className={inputClass}
@@ -880,11 +1551,11 @@ export default function AdminPage() {
 
                   <div>
                     <label className="block text-xs font-bold text-[#3E2415] mb-1">
-                      Resumo Curto (aparece abaixo do título)
+                      Resumo Curto (Opcional)
                     </label>
                     <input
                       type="text"
-                      placeholder="Ex: Escultura sacra pintada à mão com riqueza de detalhes."
+                      placeholder="Ex: Peça artesanal com acabamento fino."
                       value={prodShortDesc}
                       onChange={(e) => setProdShortDesc(e.target.value)}
                       className={inputClass}
@@ -893,11 +1564,11 @@ export default function AdminPage() {
 
                   <div>
                     <label className="block text-xs font-bold text-[#3E2415] mb-1">
-                      Descrição Completa do Produto
+                      Descrição do Produto (Opcional)
                     </label>
                     <textarea
                       rows={3}
-                      placeholder="Descreva os detalhes, dimensões, história devocional e acabamento da peça..."
+                      placeholder="Descreva os detalhes, dimensões e acabamento do produto..."
                       value={prodDesc}
                       onChange={(e) => setProdDesc(e.target.value)}
                       className={inputClass}
@@ -912,7 +1583,7 @@ export default function AdminPage() {
                         onChange={(e) => setProdFeatured(e.target.checked)}
                         className="accent-[#6B4226] w-4 h-4 rounded"
                       />
-                      <span>Destacar na Vitrine da Página Inicial</span>
+                      <span>Destacar na Página Inicial</span>
                     </label>
 
                     <label className="flex items-center gap-2 text-xs font-bold text-[#3E2415] cursor-pointer">
@@ -922,27 +1593,27 @@ export default function AdminPage() {
                         onChange={(e) => setProdIsNew(e.target.checked)}
                         className="accent-[#6B4226] w-4 h-4 rounded"
                       />
-                      <span>Exibir Selo &ldquo;Novo / Lançamento&rdquo;</span>
+                      <span>Exibir Selo &ldquo;Novo&rdquo;</span>
                     </label>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-end gap-3 pt-4 border-t border-[#7C5236]/15">
+                  <div className="flex flex-wrap items-center justify-end gap-3 pt-4 border-t border-[#8B5E3C]/20">
                     <button
                       type="button"
                       onClick={() => setShowProductModal(false)}
-                      className="px-5 py-2.5 rounded-xl text-xs font-bold text-stone-600 hover:bg-[#EFE7DD] cursor-pointer"
+                      className="px-5 py-2.5 rounded-xl text-xs font-bold text-[#5C3824] hover:bg-[#EFE2D0] cursor-pointer"
                     >
                       Cancelar
                     </button>
                     <button
                       type="submit"
                       disabled={savingProduct}
-                      className="bg-gradient-to-r from-[#6B4226] to-[#3E2415] hover:brightness-110 text-white font-extrabold px-7 py-3 rounded-xl text-xs uppercase tracking-wider shadow-md cursor-pointer"
+                      className="bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] font-extrabold px-7 py-3 rounded-xl text-xs uppercase tracking-wider shadow-md cursor-pointer"
                     >
                       {savingProduct
                         ? 'Salvando na Nuvem...'
                         : editingProductId
-                        ? 'Salvar Alterações na Nuvem'
+                        ? 'Salvar Alterações'
                         : 'Publicar Produto na Loja'}
                     </button>
                   </div>
@@ -951,7 +1622,7 @@ export default function AdminPage() {
             </form>
           )}
 
-          {/* Modal / Painel de Importação Rápida em Lote */}
+          {/* Importação Rápida em Lote */}
           {showBulkModal && (
             <form
               onSubmit={handleBulkImport}
@@ -960,10 +1631,10 @@ export default function AdminPage() {
               <div className="flex items-center justify-between">
                 <div>
                   <span className="text-[11px] font-bold uppercase tracking-widest text-[#6B4226]">
-                    Cadastro Rápido em Massa
+                    Cadastro em Massa
                   </span>
                   <h3 className="font-serif font-bold text-lg text-[#3E2415]">
-                    Importar Lista de Produtos de Uma Só Vez
+                    Importar Vários Produtos de Uma Vez
                   </h3>
                 </div>
                 <button
@@ -975,238 +1646,225 @@ export default function AdminPage() {
                 </button>
               </div>
 
-              <p className="text-xs text-stone-600 leading-relaxed">
-                Cole um produto por linha separando por ponto e vírgula (<code>;</code>) no
-                formato:{' '}
+              <p className="text-xs text-[#5C3824] leading-relaxed">
+                Cole um produto por linha separando por ponto e vírgula (<code>;</code>):{' '}
                 <strong className="text-[#3E2415]">
-                  Nome do Produto; Preço; Categoria; Estoque; Material
+                  Título; Preço; Categoria; Estoque; Material
                 </strong>
               </p>
 
               <textarea
-                rows={6}
+                rows={5}
                 required
-                placeholder={`Imagem de Santo Antônio 30cm; 149,90; imagens-sacras; 12; Resina Importada\nTerço de Madeira São Bento; 34,90; tercos-e-rosarios; 40; Madeira Imbuia\nBíblia Sagrada Ave Maria Capa Couro; 89,90; biblias-e-livros; 20; Couro Legítimo`}
+                placeholder={`Imagem de Santo Antônio 30cm; 149,90; imagens-sacras; 12; Resina\nTerço de Madeira São Bento; 34,90; tercos-e-rosarios; 40; Madeira`}
                 value={bulkText}
                 onChange={(e) => setBulkText(e.target.value)}
-                className="w-full bg-[#FAF5EE] border border-[#7C5236]/30 text-[#2C1A10] rounded-xl p-3.5 text-xs font-mono focus:outline-hidden focus:border-[#6B4226]"
+                className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl p-3.5 text-xs font-mono focus:outline-hidden focus:border-[#6B4226]"
               />
 
               <div className="flex justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setShowBulkModal(false)}
-                  className="px-4 py-2 text-xs font-bold text-stone-500 hover:text-[#3E2415] cursor-pointer"
+                  className="px-4 py-2 text-xs font-bold text-[#5C3824] cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={importingBulk}
-                  className="bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white font-extrabold px-6 py-2.5 rounded-xl text-xs uppercase tracking-wider cursor-pointer shadow-sm"
+                  className="bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] font-extrabold px-6 py-2.5 rounded-xl text-xs uppercase tracking-wider cursor-pointer shadow-sm"
                 >
-                  {importingBulk
-                    ? 'Importando para a Nuvem...'
-                    : 'Importar Todos os Produtos'}
+                  {importingBulk ? 'Importando...' : 'Importar Todos'}
                 </button>
               </div>
             </form>
           )}
 
-          {/* Barra de Busca, Filtro por Categoria e Limpeza de Exemplos */}
-          <div className="glass-card p-4 rounded-2xl border border-[#7C5236]/25 flex flex-col md:flex-row items-center justify-between gap-3">
-            <div className="flex flex-col sm:flex-row items-center gap-3 w-full md:w-auto">
-              <div className="relative w-full sm:w-72">
-                <input
-                  type="text"
-                  placeholder="Buscar produto por nome ou material..."
-                  value={adminSearch}
-                  onChange={(e) => setAdminSearch(e.target.value)}
-                  className="w-full bg-[#FAF5EE] border border-[#7C5236]/30 text-[#2C1A10] rounded-xl py-2 pl-3.5 pr-9 text-xs focus:outline-hidden focus:border-[#6B4226]"
-                />
-                <Search className="w-4 h-4 text-[#6B4226] absolute right-3 top-2.5" />
-              </div>
-
-              <select
-                value={adminCategoryFilter}
-                onChange={(e) => setAdminCategoryFilter(e.target.value)}
-                className="w-full sm:w-56 bg-[#FAF5EE] border border-[#7C5236]/30 text-[#3E2415] rounded-xl py-2 px-3 text-xs font-bold focus:outline-hidden"
-              >
-                <option value="all">Todas as Categorias ({productsList.length})</option>
-                {categoriesList.map((c) => (
-                  <option key={c.slug} value={c.slug}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+          {/* Barra de Busca de Produtos */}
+          <div className="glass-card p-4 rounded-2xl border border-[#8B5E3C]/25 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="relative w-full sm:w-80">
+              <input
+                type="text"
+                placeholder="Buscar produto cadastrado..."
+                value={adminSearch}
+                onChange={(e) => setAdminSearch(e.target.value)}
+                className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl py-2 pl-3.5 pr-9 text-xs focus:outline-hidden focus:border-[#6B4226]"
+              />
+              <Search className="w-4 h-4 text-[#6B4226] absolute right-3 top-2.5" />
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 w-full md:w-auto justify-end">
-              <button
-                type="button"
-                onClick={removeDemoProducts}
-                className="px-3.5 py-2 rounded-xl bg-[#FAF5EE] hover:bg-red-50 text-[#3E2415] hover:text-red-700 border border-[#7C5236]/25 text-[11px] font-bold transition cursor-pointer"
-              >
-                Limpar Produtos de Exemplo
-              </button>
-              <button
-                type="button"
-                onClick={restoreCatalog}
-                className="px-3.5 py-2 rounded-xl bg-[#FAF5EE] hover:bg-[#F3E9DC] text-[#6B4226] border border-[#7C5236]/25 text-[11px] font-bold flex items-center gap-1 transition cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" /> Restaurar Exemplos
-              </button>
-            </div>
+            <select
+              value={adminCategoryFilter}
+              onChange={(e) => setAdminCategoryFilter(e.target.value)}
+              className="w-full sm:w-64 bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] rounded-xl py-2 px-3 text-xs font-bold focus:outline-hidden"
+            >
+              <option value="all">Todas as Categorias ({productsList.length})</option>
+              {categoriesList.map((c) => (
+                <option key={c.slug} value={c.slug}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
           </div>
 
-          {/* Tabela de Produtos com Miniatura, Edição Rápida e Exclusão */}
-          <div className="glass-card rounded-2xl border border-[#7C5236]/25 overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs text-stone-700">
-                <thead className="bg-[#EFE7DD] uppercase font-bold text-[#3E2415] border-b border-[#7C5236]/20">
-                  <tr>
-                    <th className="p-4">Foto</th>
-                    <th className="p-4">Produto</th>
-                    <th className="p-4">Categoria</th>
-                    <th className="p-4">Preço</th>
-                    <th className="p-4">Estoque</th>
-                    <th className="p-4">Status</th>
-                    <th className="p-4 text-right">Ações</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#7C5236]/15">
-                  {filteredAdminProducts.map((p) => (
-                    <tr key={p.id} className="hover:bg-[#FAF5EE]/80">
-                      <td className="p-3">
-                        <div className="w-12 h-12 rounded-xl bg-[#F3E9DC] border border-[#C8A98E] overflow-hidden flex items-center justify-center shrink-0">
-                          {p.images && p.images.length > 0 ? (
-                            <img
-                              src={p.images[0]}
-                              alt={p.name}
-                              className="w-full h-full object-cover"
-                            />
+          {/* Lista / Tabela de Produtos Cadastrados */}
+          {filteredAdminProducts.length === 0 ? (
+            <div className="glass-card rounded-3xl p-12 text-center border border-[#8B5E3C]/25 space-y-4">
+              <Package className="w-10 h-10 text-[#6B4226]/70 mx-auto" />
+              <h3 className="font-serif font-bold text-xl text-[#3E2415]">
+                Nenhum produto cadastrado ainda
+              </h3>
+              <p className="text-xs text-[#5C3824] max-w-md mx-auto">
+                Todos os produtos de exemplo foram removidos. Clique no botão abaixo para adicionar
+                o primeiro produto real da sua loja com foto, título e preço.
+              </p>
+              <button
+                type="button"
+                onClick={openNewProductForm}
+                className="inline-flex items-center gap-2 bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] px-6 py-3 rounded-xl text-xs font-extrabold uppercase tracking-wider cursor-pointer shadow-md"
+              >
+                <Plus className="w-4 h-4" /> Adicionar Primeiro Produto
+              </button>
+            </div>
+          ) : (
+            <div className="glass-card rounded-2xl border border-[#8B5E3C]/25 overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs text-stone-700">
+                  <thead className="bg-[#EFE2D0] uppercase font-bold text-[#3E2415] border-b border-[#8B5E3C]/25">
+                    <tr>
+                      <th className="p-4">Foto</th>
+                      <th className="p-4">Título do Produto</th>
+                      <th className="p-4">Categoria</th>
+                      <th className="p-4">Preço</th>
+                      <th className="p-4">Estoque</th>
+                      <th className="p-4 text-right">Ações</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#8B5E3C]/15">
+                    {filteredAdminProducts.map((p) => (
+                      <tr key={p.id} className="hover:bg-[#FAF4EB]/80">
+                        <td className="p-3">
+                          <div className="w-12 h-12 rounded-xl bg-[#EFE2D0] border border-[#8B5E3C]/35 overflow-hidden flex items-center justify-center shrink-0">
+                            {p.images && p.images.length > 0 ? (
+                              <img
+                                src={p.images[0]}
+                                alt={p.name}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => openEditProductForm(p)}
+                                className="text-[9px] font-bold text-[#6B4226] text-center leading-tight px-1 hover:underline cursor-pointer"
+                              >
+                                + Foto
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-4">
+                          <div className="font-bold text-[#2C1A10]">{p.name}</div>
+                          {p.material && (
+                            <span className="text-[11px] text-[#5C3824] block">{p.material}</span>
+                          )}
+                        </td>
+                        <td className="p-4 text-[#5C3824]">{p.category_slug}</td>
+                        <td className="p-4">
+                          {p.promo_price && p.promo_price < p.price ? (
+                            <div>
+                              <span className="text-[10px] text-stone-400 line-through block">
+                                R$ {p.price.toFixed(2).replace('.', ',')}
+                              </span>
+                              <strong className="text-[#6B4226] font-extrabold">
+                                R$ {p.promo_price.toFixed(2).replace('.', ',')}
+                              </strong>
+                            </div>
                           ) : (
+                            <strong className="text-[#3E2415] font-bold">
+                              R$ {p.price.toFixed(2).replace('.', ',')}
+                            </strong>
+                          )}
+                        </td>
+                        <td className="p-4">
+                          <span className="px-2.5 py-0.5 rounded-full font-bold bg-[#EFE2D0] text-[#3E2415] border border-[#6B4226]/30">
+                            {p.stock} un.
+                          </span>
+                        </td>
+                        <td className="p-4 text-right">
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => openEditProductForm(p)}
-                              className="text-[9px] font-bold text-[#6B4226] text-center leading-tight px-1 hover:underline cursor-pointer"
-                              title="Clique para enviar foto"
+                              className="px-3 py-1.5 rounded-lg bg-[#EFE2D0] hover:bg-[#6B4226] text-[#3E2415] hover:text-white font-bold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
                             >
-                              + Foto
+                              <Pencil className="w-3.5 h-3.5" /> Editar / Foto
                             </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="p-4">
-                        <div className="font-bold text-[#2C1A10]">{p.name}</div>
-                        {p.material && (
-                          <span className="text-[11px] text-stone-500 block">{p.material}</span>
-                        )}
-                      </td>
-                      <td className="p-4 text-stone-600">{p.category_slug}</td>
-                      <td className="p-4">
-                        {p.promo_price && p.promo_price < p.price ? (
-                          <div>
-                            <span className="text-[10px] text-stone-400 line-through block">
-                              R$ {p.price.toFixed(2).replace('.', ',')}
-                            </span>
-                            <strong className="text-[#6B4226] font-extrabold">
-                              R$ {p.promo_price.toFixed(2).replace('.', ',')}
-                            </strong>
+                            <Link
+                              href={`/produto/${p.slug}`}
+                              className="p-1.5 rounded-lg text-[#5C3824] hover:text-[#3E2415] hover:bg-[#EFE2D0] transition"
+                              title="Ver página do produto"
+                            >
+                              <ExternalLink className="w-4 h-4" />
+                            </Link>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteProduct(p.id)}
+                              className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
+                              title="Excluir produto"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
                           </div>
-                        ) : (
-                          <strong className="text-[#3E2415] font-bold">
-                            R$ {p.price.toFixed(2).replace('.', ',')}
-                          </strong>
-                        )}
-                      </td>
-                      <td className="p-4">
-                        <span
-                          className={`px-2.5 py-0.5 rounded-full font-bold ${
-                            p.stock < 5
-                              ? 'bg-[#EFE7DD] text-[#3E2415] border border-[#7C5236]/30'
-                              : 'bg-[#F3E9DC] text-[#3E2415] border border-[#6B4226]/30'
-                          }`}
-                        >
-                          {p.stock} un.
-                        </span>
-                      </td>
-                      <td className="p-4">
-                        {!p.is_demo ? (
-                          <span className="text-[10px] bg-[#6B4226] text-[#F3E9DC] font-bold px-2.5 py-0.5 rounded-full">
-                            ✦ Produto Oficial
-                          </span>
-                        ) : (
-                          <span className="text-[10px] bg-[#FAF5EE] text-[#7C5236] font-semibold px-2.5 py-0.5 rounded-full border border-[#7C5236]/25">
-                            Exemplo
-                          </span>
-                        )}
-                      </td>
-                      <td className="p-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openEditProductForm(p)}
-                            className="px-3 py-1.5 rounded-lg bg-[#F3E9DC] hover:bg-[#6B4226] text-[#3E2415] hover:text-white font-bold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
-                            title="Editar produto ou adicionar foto"
-                          >
-                            <Pencil className="w-3.5 h-3.5" /> Editar / Foto
-                          </button>
-                          <Link
-                            href={`/produto/${p.slug}`}
-                            className="p-1.5 rounded-lg text-stone-500 hover:text-[#3E2415] hover:bg-[#F3E9DC] transition"
-                            title="Ver página do produto"
-                          >
-                            <ExternalLink className="w-4 h-4" />
-                          </Link>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteProduct(p.id)}
-                            className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
-                            title="Excluir produto"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       )}
 
+      {/* =====================================================================
+          ABA 3: VISÃO GERAL (MÉTRICAS 100% REAIS)
+      ===================================================================== */}
       {tab === 'dashboard' && (
         <div className="space-y-8">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            <div className="glass-card p-6 rounded-2xl border border-[#7C5236]/25">
-              <span className="text-xs text-stone-500 font-medium">Faturamento no Período</span>
-              <div className="text-3xl font-extrabold text-[#3E2415] mt-1">R$ 14.890,50</div>
+            <div className="glass-card p-6 rounded-2xl border border-[#8B5E3C]/25">
+              <span className="text-xs text-[#5C3824] font-medium">Faturamento Confirmado (Pago)</span>
+              <div className="text-3xl font-extrabold text-[#3E2415] mt-1">
+                R$ {totalPaidRevenue.toFixed(2).replace('.', ',')}
+              </div>
               <span className="text-[11px] text-[#6B4226] font-bold mt-2 block">
-                ✦ Liquidado via Sicredi 748
+                ✦ {paidOrders.length} pedido(s) pago(s)
               </span>
             </div>
 
-            <div className="glass-card p-6 rounded-2xl border border-[#7C5236]/25">
-              <span className="text-xs text-stone-500 font-medium">Pedidos Realizados</span>
-              <div className="text-3xl font-extrabold text-[#3E2415] mt-1">84</div>
-              <span className="text-[11px] text-stone-500 mt-2 block">12 aguardando pagamento</span>
+            <div className="glass-card p-6 rounded-2xl border border-[#8B5E3C]/25">
+              <span className="text-xs text-[#5C3824] font-medium">Pedidos Realizados</span>
+              <div className="text-3xl font-extrabold text-[#3E2415] mt-1">
+                {storeOrders.length}
+              </div>
+              <span className="text-[11px] text-amber-800 font-semibold mt-2 block">
+                {unpaidOrders.length} aguardando pagamento
+              </span>
             </div>
 
-            <div className="glass-card p-6 rounded-2xl border border-[#7C5236]/25">
-              <span className="text-xs text-stone-500 font-medium">Artigos no Catálogo</span>
+            <div className="glass-card p-6 rounded-2xl border border-[#8B5E3C]/25">
+              <span className="text-xs text-[#5C3824] font-medium">Produtos na Loja</span>
               <div className="text-3xl font-extrabold text-[#3E2415] mt-1">
                 {productsList.length}
               </div>
-              <span className="text-[11px] text-[#7C5236] font-bold mt-2 block">
-                Sincronizados com Firebase Cloud
+              <span className="text-[11px] text-[#6B4226] font-bold mt-2 block">
+                Sincronizados na nuvem
               </span>
             </div>
 
-            <div className="glass-card p-6 rounded-2xl border border-[#7C5236]/25">
-              <span className="text-xs text-stone-500 font-medium">Gateway Ativo</span>
+            <div className="glass-card p-6 rounded-2xl border border-[#8B5E3C]/25">
+              <span className="text-xs text-[#5C3824] font-medium">Gateway Ativo</span>
               <div className="text-2xl font-extrabold text-[#6B4226] mt-1 flex items-center gap-1.5">
                 <Building2 className="w-6 h-6" /> SICREDI 748
               </div>
@@ -1216,7 +1874,7 @@ export default function AdminPage() {
             </div>
           </div>
 
-          <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#7C5236]/25">
+          <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#8B5E3C]/25">
             <h3 className="font-serif font-bold text-lg text-[#3E2415] mb-4">
               Ações Rápidas do Administrador
             </h3>
@@ -1226,37 +1884,37 @@ export default function AdminPage() {
                   setTab('products');
                   openNewProductForm();
                 }}
-                className="bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white font-extrabold px-5 py-3 rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer shadow-sm"
+                className="bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] font-extrabold px-5 py-3 rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer shadow-sm"
               >
-                <Plus className="w-4 h-4" /> Cadastrar Novo Produto
+                <Plus className="w-4 h-4" /> Adicionar Produto
+              </button>
+              <button
+                onClick={() => {
+                  setTab('orders');
+                  void loadAllStoreOrders();
+                }}
+                className="bg-[#EFE2D0] hover:bg-[#E6D3BC] text-[#3E2415] border border-[#6B4226]/40 font-extrabold px-5 py-3 rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer shadow-sm"
+              >
+                <ShoppingBag className="w-4 h-4 text-[#6B4226]" /> Ver Produtos Vendidos & Entregas
               </button>
               <button
                 onClick={() => setTab('sicredi')}
-                className="bg-[#6B4226] hover:bg-[#3E2415] text-white font-extrabold px-5 py-3 rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer shadow-sm"
+                className="bg-[#FAF4EB] hover:bg-[#EFE2D0] text-[#3E2415] border border-[#8B5E3C]/30 font-bold px-5 py-3 rounded-xl text-xs uppercase tracking-wider flex items-center gap-2 transition cursor-pointer"
               >
-                <Building2 className="w-4 h-4" /> Configurar API Sicredi (PIX / Cartão / Boleto)
-              </button>
-              <button
-                onClick={removeDemoProducts}
-                className="bg-[#FAF5EE] hover:bg-red-50 hover:border-red-300 hover:text-red-700 text-[#3E2415] font-semibold px-5 py-3 rounded-xl text-xs transition border border-[#7C5236]/25 cursor-pointer"
-              >
-                Remover Produtos de Demonstração
-              </button>
-              <button
-                onClick={restoreCatalog}
-                className="bg-[#FAF5EE] hover:bg-[#F3E9DC] text-[#6B4226] font-semibold px-5 py-3 rounded-xl text-xs transition border border-[#6B4226]/30 flex items-center gap-1.5 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" /> Restaurar Catálogo Padrão
+                <Building2 className="w-4 h-4 text-[#6B4226]" /> Configurar API Sicredi
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* =====================================================================
+          ABA 4: PAGAMENTOS SICREDI (748)
+      ===================================================================== */}
       {tab === 'sicredi' && (
         <div className="space-y-8">
-          <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#7C5236]/25 space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#7C5236]/15 pb-4">
+          <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#8B5E3C]/25 space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#8B5E3C]/15 pb-4">
               <div>
                 <span className="text-[11px] font-bold uppercase tracking-widest text-[#6B4226] flex items-center gap-1.5">
                   <Building2 className="w-3.5 h-3.5" /> Portal do Desenvolvedor Sicredi (Banco 748)
@@ -1265,14 +1923,14 @@ export default function AdminPage() {
                   Configuração das APIs de Pagamento Sicredi
                 </h2>
               </div>
-              <span className="px-3.5 py-1.5 rounded-full bg-[#F3E9DC] border border-[#6B4226]/30 text-xs font-bold text-[#3E2415] flex items-center gap-1.5">
+              <span className="px-3.5 py-1.5 rounded-full bg-[#EFE2D0] border border-[#6B4226]/30 text-xs font-bold text-[#3E2415] flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-[#6B4226]" />
                 Modo Atual: {sicrediEnv === 'production' ? 'Produção Sicredi' : 'Sandbox / Homologação'}
               </span>
             </div>
 
             {savedSicrediMsg && (
-              <div className="p-4 rounded-xl bg-[#F3E9DC] border border-[#6B4226] text-[#3E2415] text-xs font-bold flex items-center gap-2">
+              <div className="p-4 rounded-xl bg-[#EFE2D0] border border-[#6B4226] text-[#3E2415] text-xs font-bold flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-[#6B4226]" />
                 <span>{savedSicrediMsg}</span>
               </div>
@@ -1306,11 +1964,9 @@ export default function AdminPage() {
                 </div>
               </div>
 
-              {/* 1. API Pix Sicredi */}
-              <div className="p-5 rounded-2xl bg-[#FAF5EE] border border-[#7C5236]/20 space-y-4">
+              <div className="p-5 rounded-2xl bg-[#FAF4EB] border border-[#8B5E3C]/20 space-y-4">
                 <h3 className="font-serif font-bold text-sm text-[#3E2415] flex items-center gap-2">
-                  <QrCode className="w-4 h-4 text-[#6B4226]" /> 1. API Pix Sicredi (Padrão BACEN —
-                  Cobrança Imediata & Webhook)
+                  <QrCode className="w-4 h-4 text-[#6B4226]" /> 1. API Pix Sicredi
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
@@ -1340,11 +1996,9 @@ export default function AdminPage() {
                 </div>
               </div>
 
-              {/* 2. API de Cobrança / Boleto Híbrido Sicredi */}
-              <div className="p-5 rounded-2xl bg-[#FAF5EE] border border-[#7C5236]/20 space-y-4">
+              <div className="p-5 rounded-2xl bg-[#FAF4EB] border border-[#8B5E3C]/20 space-y-4">
                 <h3 className="font-serif font-bold text-sm text-[#3E2415] flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-[#6B4226]" /> 2. API de Cobrança / Boleto
-                  Híbrido Sicredi (Banco 748)
+                  <FileText className="w-4 h-4 text-[#6B4226]" /> 2. API de Cobrança / Boleto Híbrido (748)
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
@@ -1385,7 +2039,7 @@ export default function AdminPage() {
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Token x-api-key (Portal Developer)
+                      Token x-api-key
                     </label>
                     <input
                       type="password"
@@ -1397,7 +2051,7 @@ export default function AdminPage() {
                   </div>
                   <div className="sm:col-span-2">
                     <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Código de Acesso (Gerado no Internet Banking Sicredi)
+                      Código de Acesso (Internet Banking Sicredi)
                     </label>
                     <input
                       type="password"
@@ -1410,16 +2064,14 @@ export default function AdminPage() {
                 </div>
               </div>
 
-              {/* 3. API Cartão Crédito / Débito Sicredi */}
-              <div className="p-5 rounded-2xl bg-[#FAF5EE] border border-[#7C5236]/20 space-y-4">
+              <div className="p-5 rounded-2xl bg-[#FAF4EB] border border-[#8B5E3C]/20 space-y-4">
                 <h3 className="font-serif font-bold text-sm text-[#3E2415] flex items-center gap-2">
-                  <CreditCard className="w-4 h-4 text-[#6B4226]" /> 3. API E-commerce Cartão de
-                  Crédito e Débito (Sicredi Pagamentos)
+                  <CreditCard className="w-4 h-4 text-[#6B4226]" /> 3. API Cartão Crédito e Débito
                 </h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Merchant ID (Estabelecimento Sicredi)
+                      Merchant ID
                     </label>
                     <input
                       type="text"
@@ -1431,7 +2083,7 @@ export default function AdminPage() {
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-stone-700 mb-1">
-                      Merchant Key (Chave E-commerce Sicredi)
+                      Merchant Key
                     </label>
                     <input
                       type="password"
@@ -1447,7 +2099,7 @@ export default function AdminPage() {
               <div className="flex justify-end">
                 <button
                   type="submit"
-                  className="bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white font-extrabold px-6 py-3 rounded-xl text-xs uppercase tracking-wider shadow-sm cursor-pointer"
+                  className="bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] font-extrabold px-6 py-3 rounded-xl text-xs uppercase tracking-wider shadow-sm cursor-pointer"
                 >
                   Salvar Credenciais Sicredi
                 </button>
@@ -1455,15 +2107,13 @@ export default function AdminPage() {
             </form>
           </div>
 
-          {/* Simulador de Teste Rápido da Integração Sicredi */}
-          <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#7C5236]/25 space-y-5">
+          <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#8B5E3C]/25 space-y-5">
             <div>
               <h3 className="font-serif font-bold text-lg text-[#3E2415]">
                 Simulador e Teste de Emissão Sicredi (Sandbox)
               </h3>
-              <p className="text-xs text-stone-600 mt-0.5">
-                Clique em uma das modalidades abaixo para testar a geração de cobrança (R$ 149,90) e
-                visualizar o retorno real da integração:
+              <p className="text-xs text-[#5C3824] mt-0.5">
+                Teste a geração de cobrança (R$ 149,90) para conferir o retorno da integração:
               </p>
             </div>
 
@@ -1474,7 +2124,7 @@ export default function AdminPage() {
                 onClick={() => handleTestSicrediApi('pix')}
                 className="bg-[#6B4226] hover:bg-[#3E2415] text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer transition"
               >
-                <QrCode className="w-4 h-4" /> Testar PIX Dinâmico Sicredi
+                <QrCode className="w-4 h-4" /> Testar PIX Dinâmico
               </button>
               <button
                 type="button"
@@ -1488,17 +2138,17 @@ export default function AdminPage() {
                 type="button"
                 disabled={testingMethod}
                 onClick={() => handleTestSicrediApi('credit_card')}
-                className="bg-[#FAF5EE] hover:bg-[#F3E9DC] text-[#3E2415] border border-[#6B4226]/40 font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer transition"
+                className="bg-[#FAF4EB] hover:bg-[#EFE2D0] text-[#3E2415] border border-[#6B4226]/40 font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer transition"
               >
-                <CreditCard className="w-4 h-4" /> Testar Cartão de Crédito (3x)
+                <CreditCard className="w-4 h-4" /> Testar Crédito (3x)
               </button>
               <button
                 type="button"
                 disabled={testingMethod}
                 onClick={() => handleTestSicrediApi('debit_card')}
-                className="bg-[#FAF5EE] hover:bg-[#F3E9DC] text-[#3E2415] border border-[#6B4226]/40 font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer transition"
+                className="bg-[#FAF4EB] hover:bg-[#EFE2D0] text-[#3E2415] border border-[#6B4226]/40 font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer transition"
               >
-                <CreditCard className="w-4 h-4" /> Testar Cartão de Débito
+                <CreditCard className="w-4 h-4" /> Testar Débito
               </button>
             </div>
 
@@ -1528,8 +2178,11 @@ export default function AdminPage() {
         </div>
       )}
 
+      {/* =====================================================================
+          ABA 5: CATEGORIAS
+      ===================================================================== */}
       {tab === 'categories' && (
-        <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#7C5236]/25">
+        <div className="glass-card p-6 sm:p-8 rounded-2xl border border-[#8B5E3C]/25">
           <h3 className="font-serif font-bold text-xl text-[#3E2415] mb-5">
             Estrutura de Categorias Cadastradas ({categoriesList.length})
           </h3>
@@ -1537,7 +2190,7 @@ export default function AdminPage() {
             {categoriesList.map((c) => (
               <div
                 key={c.slug}
-                className="p-3.5 bg-[#FAF5EE] rounded-xl border border-[#7C5236]/25 flex justify-between items-center text-xs"
+                className="p-3.5 bg-[#FAF4EB] rounded-xl border border-[#8B5E3C]/25 flex justify-between items-center text-xs"
               >
                 <div>
                   <span className="font-bold text-[#3E2415] block">{c.name}</span>

@@ -463,10 +463,25 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="lg:col-span-8 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-            {devotionProducts.map((product) => (
-              <ProductCard key={product.id} product={product} />
-            ))}
+          <div className="lg:col-span-8">
+            {devotionProducts.length === 0 ? (
+              <div className="glass-card rounded-3xl p-10 h-full flex flex-col items-center justify-center text-center border border-[#8B5E3C]/25">
+                <Sparkles className="w-8 h-8 text-[#6B4226] mb-3" />
+                <h4 className="font-serif font-bold text-lg text-[#3E2415] mb-1">
+                  Novos Artigos Devocionais em Breve
+                </h4>
+                <p className="text-xs text-[#5C3824] max-w-md leading-relaxed">
+                  Estamos cadastrando os artigos oficiais da loja Santo Antônio. Em breve você
+                  poderá conferir aqui os produtos dedicados a {activeDevotion.name}.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+                {devotionProducts.map((product) => (
+                  <ProductCard key={product.id} product={product} />
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -509,11 +524,31 @@ export default function HomePage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
-            {displayedProducts.map((product) => (
-              <ProductCard key={product.id} product={product} />
-            ))}
-          </div>
+          {displayedProducts.length === 0 ? (
+            <div className="glass-card rounded-3xl p-12 text-center border border-[#8B5E3C]/25 max-w-2xl mx-auto">
+              <Sparkles className="w-9 h-9 text-[#6B4226] mx-auto mb-3" />
+              <h3 className="font-serif font-bold text-xl text-[#3E2415] mb-2">
+                Catálogo Oficial em Preparação
+              </h3>
+              <p className="text-xs sm:text-sm text-[#5C3824] leading-relaxed mb-5">
+                Os artigos religiosos oficiais da loja Santo Antônio estão sendo adicionados pelo
+                administrador. Volte em breve ou acesse o Painel Administrativo para cadastrar os
+                produtos.
+              </p>
+              <Link
+                href="/admin"
+                className="inline-flex items-center gap-2 px-6 py-3 rounded-full bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] text-xs font-extrabold uppercase tracking-wider transition"
+              >
+                Acessar Painel Admin <ArrowRight className="w-4 h-4" />
+              </Link>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
+              {displayedProducts.map((product) => (
+                <ProductCard key={product.id} product={product} />
+              ))}
+            </div>
+          )}
 
           <div className="mt-12 text-center">
             <Link

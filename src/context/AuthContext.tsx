@@ -21,6 +21,8 @@ import {
   saveUserOrdersToCloud,
   fetchUserOrdersFromCloud,
   saveUserCartToCloud,
+  saveStoreOrderToCloud,
+  updateStoreOrderInCloud,
 } from '@/lib/cloud/sync';
 
 export type User = {
@@ -162,12 +164,22 @@ const ACCOUNTS_DB_KEY = 'santo_antonio_accounts_db_v2';
 const ACTIVE_SESSION_KEY = 'santo_antonio_active_session_v2';
 
 const AUTHORIZED_ADMIN_EMAILS = new Set([
-  'luizgomesantonio19@gmail.com',
+  'admin@santoantonio.com',
   'admin@espacocatolicosantoantonio.com.br',
+  'luizgomesantonio19@gmail.com',
   'contato@espacocatolicosantoantonio.com.br',
 ]);
 
-const VALID_ADMIN_PINS = new Set(['SANTOANTONIO2026', 'ADMIN2026', 'SANTOANTONIO']);
+const BUILTIN_ADMIN_EMAIL = 'admin@santoantonio.com';
+const BUILTIN_ADMIN_ALIASES = new Set([
+  'admin',
+  'admin@santoantonio.com',
+  'admin@santoantonio.com.br',
+  'admin@espacocatolicosantoantonio.com.br',
+]);
+const BUILTIN_ADMIN_PASSWORD = process.env.NEXT_PUBLIC_ADMIN_DEFAULT_PASSWORD || 'admin1234';
+
+const VALID_ADMIN_PINS = new Set(['ADMIN1234', 'SANTOANTONIO2026', 'ADMIN2026', 'SANTOANTONIO']);
 
 export function sanitizeText(input: string | undefined, maxLen = 140): string {
   if (!input) return '';
@@ -654,7 +666,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     asAdmin = false,
     adminPin?: string
   ): Promise<AuthResult> => {
-    const cleanEmail = email.trim().toLowerCase();
+    const rawLogin = email.trim().toLowerCase();
+    const cleanEmail = rawLogin === 'admin' ? BUILTIN_ADMIN_EMAIL : rawLogin;
     if (!cleanEmail || !password) {
       return { ok: false, error: 'Preencha seu e-mail e sua senha.' };
     }
@@ -665,6 +678,39 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         ok: false,
         error: `Muitas tentativas incorretas. Por segurança, aguarde ${rateCheck.waitSeconds} segundos antes de tentar novamente.`,
       };
+    }
+
+    // Conta padrão de Administrador (admin@santoantonio.com ou "admin" com senha admin1234)
+    if (BUILTIN_ADMIN_ALIASES.has(rawLogin) && password === BUILTIN_ADMIN_PASSWORD) {
+      clearFailedAttempts(cleanEmail);
+      const adminEmail =
+        rawLogin === 'admin' ? BUILTIN_ADMIN_EMAIL : cleanEmail;
+      const existingCloud = await fetchAccountFromCloud(adminEmail);
+      const adminUser: User = {
+        id: existingCloud?.id || deterministicUserId(adminEmail),
+        email: adminEmail,
+        name: existingCloud?.name || 'Administrador Santo Antônio',
+        cpf: existingCloud?.cpf || '',
+        phone: existingCloud?.phone || '',
+        avatar_url: existingCloud?.avatar_url || '',
+        provider: 'email',
+        role: 'admin',
+        createdAt: existingCloud?.createdAt || new Date().toISOString(),
+      };
+      const passwordHash = await hashPasswordSecure(password, adminEmail);
+      const adminRecord: StoredAccountRecord = {
+        ...adminUser,
+        passwordHash,
+      };
+      const db = readAccountsDb();
+      db[adminEmail] = adminRecord;
+      writeAccountsDb(db);
+      void saveAccountToCloud(adminRecord);
+
+      setUser(adminUser);
+      localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(adminUser));
+      await loadIsolatedUserData(adminUser);
+      return { ok: true, user: adminUser };
     }
 
     const fb = getFirebaseInstances();
@@ -1150,7 +1196,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const activeUserId = user?.id || 'guest';
     const orderId = `ord_${Date.now()}`;
     const orderNumber = orderData.orderNumber;
-    const createdAt = new Date().toLocaleDateString('pt-BR');
+    const now = new Date();
+    const createdAt = `${now.toLocaleDateString('pt-BR')} às ${now.toLocaleTimeString('pt-BR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`;
 
     const createdOrder: CustomerOrder = {
       ...orderData,
@@ -1160,6 +1210,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       status: orderData.status || 'awaiting_payment',
       createdAt,
     };
+
+    // Sempre salva o pedido no registro global de vendas da loja na nuvem (para o painel Admin)
+    await saveStoreOrderToCloud(createdOrder);
 
     if (user) {
       const nextOrders = [createdOrder, ...orders];
@@ -1203,6 +1256,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const confirmOrderPayment = async (orderId: string) => {
+    await updateStoreOrderInCloud(orderId, { status: 'paid' });
     if (!user) return;
     const next = orders.map((o) =>
       o.id === orderId ? { ...o, status: 'paid' as const } : o
@@ -1213,6 +1267,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const cancelUserOrder = async (orderId: string) => {
+    await updateStoreOrderInCloud(orderId, { status: 'cancelled' });
     if (!user) return;
     const next = orders.map((o) =>
       o.id === orderId ? { ...o, status: 'cancelled' as const } : o

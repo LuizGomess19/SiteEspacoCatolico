@@ -1,5 +1,4 @@
 import {
-  demoProducts,
   demoCategories,
   demoReviews,
   demoBanners,
@@ -22,35 +21,12 @@ export interface CloudCatalogMeta {
   updatedAt: string;
 }
 
-// Convert demo products to application Product format
+/**
+ * Todos os produtos de exemplo foram removidos.
+ * O catálogo exibe exclusivamente os produtos reais cadastrados pelo Administrador.
+ */
 export const getBaseDemoProducts = (): Product[] => {
-  return demoProducts.map((p, idx) => ({
-    id: `demo-${idx + 1}`,
-    name: p.name,
-    slug: p.slug,
-    category_slug: p.category,
-    short_description: p.short,
-    description: p.description,
-    price: p.price,
-    promo_price: p.promo,
-    stock: p.stock || (p.variants ? p.variants.reduce((acc, v) => acc + v.stock, 0) : 10),
-    material: p.material,
-    weight_grams: p.weight,
-    variant_label: p.variantLabel,
-    variants: p.variants?.map((v, vIdx) => ({
-      id: `v-${idx}-${vIdx}`,
-      name: v.name,
-      price_override: v.price,
-      stock: v.stock,
-    })),
-    images: [],
-    is_featured: p.featured,
-    is_new: p.isNew,
-    is_demo: true,
-    sales_count: p.sales || 0,
-    rating_avg: 5,
-    rating_count: 12,
-  }));
+  return [];
 };
 
 function readCustomProducts(): Product[] {
@@ -59,7 +35,7 @@ function readCustomProducts(): Product[] {
     const raw = localStorage.getItem(CUSTOM_CATALOG_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.filter((p: Product) => !p.is_demo) : [];
   } catch {
     return [];
   }
@@ -102,26 +78,10 @@ function notifyCatalogUpdated() {
 }
 
 export const getDemoProducts = (): Product[] => {
-  const base = getBaseDemoProducts();
-  if (typeof window === 'undefined') return base;
+  if (typeof window === 'undefined') return [];
   const custom = readCustomProducts();
   const removed = readRemovedIds();
-
-  // Custom products can either be brand-new products OR edited overrides of base demo products
-  const customMap = new Map<string, Product>();
-  for (const cp of custom) {
-    customMap.set(cp.id, cp);
-  }
-
-  const mergedBase = base
-    .filter((p) => !removed.has(p.id))
-    .map((p) => (customMap.has(p.id) ? customMap.get(p.id)! : p));
-
-  const purelyNewCustom = custom.filter(
-    (p) => !removed.has(p.id) && !base.some((b) => b.id === p.id)
-  );
-
-  return [...purelyNewCustom, ...mergedBase];
+  return custom.filter((p) => !p.is_demo && !removed.has(p.id));
 };
 
 export const getDemoCategories = (): Category[] => {
@@ -163,11 +123,11 @@ export const demoStore = {
   getCoupons: () => demoCoupons,
 
   /**
-   * Pulls the shared store catalog from Firebase Cloud Firestore so any product
-   * added, edited, or deleted by the Admin appears on the client's phone and PC.
+   * Busca os produtos reais cadastrados no Firebase Cloud Firestore
+   * para exibir em qualquer celular ou computador.
    */
   syncFromCloud: async (): Promise<Product[]> => {
-    if (typeof window === 'undefined') return getBaseDemoProducts();
+    if (typeof window === 'undefined') return [];
     if (cloudSyncInFlight) return cloudSyncInFlight;
 
     cloudSyncInFlight = (async () => {
@@ -180,13 +140,17 @@ export const demoStore = {
 
         const fetchedProducts = await Promise.all(
           (meta.customIds || []).map(async (id) => {
+            // Ignora antigos overrides de demo se houver
+            if (id.startsWith('demo-')) return null;
             const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
             const remoteProd = await cloudGetJson<Product>(`${CLOUD_ITEM_PREFIX}${safeId}`);
             return remoteProd || localMap.get(id) || null;
           })
         );
 
-        const validCustom = fetchedProducts.filter((p): p is Product => Boolean(p));
+        const validCustom = fetchedProducts.filter(
+          (p): p is Product => p !== null && !p.is_demo
+        );
         writeCustomProducts(validCustom);
         writeRemovedIds(new Set(meta.removedIds || []));
         notifyCatalogUpdated();
@@ -202,68 +166,65 @@ export const demoStore = {
   },
 
   /**
-   * Adds a new product or updates an existing product, persisting locally and in Cloud Firestore.
+   * Cadastra um novo produto ou atualiza um existente, salvando localmente e no Cloud Firestore.
    */
   saveProduct: async (product: Product): Promise<Product[]> => {
+    const cleanProduct: Product = { ...product, is_demo: false };
     if (typeof window !== 'undefined') {
       const current = readCustomProducts();
-      const existingIdx = current.findIndex((p) => p.id === product.id);
+      const existingIdx = current.findIndex((p) => p.id === cleanProduct.id);
       let updated: Product[];
       if (existingIdx >= 0) {
         updated = [...current];
-        updated[existingIdx] = product;
+        updated[existingIdx] = cleanProduct;
       } else {
-        updated = [product, ...current];
+        updated = [cleanProduct, ...current];
       }
       writeCustomProducts(updated);
 
       const removed = readRemovedIds();
-      if (removed.has(product.id)) {
-        removed.delete(product.id);
+      if (removed.has(cleanProduct.id)) {
+        removed.delete(cleanProduct.id);
         writeRemovedIds(removed);
       }
 
       notifyCatalogUpdated();
       await Promise.all([
-        syncProductItemToCloud(product),
+        syncProductItemToCloud(cleanProduct),
         syncMetaToCloud(updated, removed),
       ]);
     }
     return getDemoProducts();
   },
 
-  /**
-   * Synchronous wrapper for backwards compatibility, also triggers background cloud sync.
-   */
   addCustomProduct: (product: Product): Product[] => {
+    const cleanProduct: Product = { ...product, is_demo: false };
     if (typeof window !== 'undefined') {
       const current = readCustomProducts();
-      const updated = [product, ...current.filter((p) => p.id !== product.id)];
+      const updated = [cleanProduct, ...current.filter((p) => p.id !== cleanProduct.id)];
       writeCustomProducts(updated);
       const removed = readRemovedIds();
       notifyCatalogUpdated();
       void Promise.all([
-        syncProductItemToCloud(product),
+        syncProductItemToCloud(cleanProduct),
         syncMetaToCloud(updated, removed),
       ]);
     }
     return getDemoProducts();
   },
 
-  /**
-   * Bulk imports multiple products at once and syncs them to Cloud Firestore.
-   */
   bulkAddProducts: async (newProducts: Product[]): Promise<Product[]> => {
-    if (typeof window !== 'undefined' && newProducts.length > 0) {
+    const cleanNew = newProducts.map((p) => ({ ...p, is_demo: false }));
+    if (typeof window !== 'undefined' && cleanNew.length > 0) {
       const current = readCustomProducts();
-      const newIds = new Set(newProducts.map((p) => p.id));
-      const updated = [...newProducts, ...current.filter((p) => !newIds.has(p.id))];
+      const newIds = new Set(cleanNew.map((p) => p.id));
+      const updated = [...cleanNew, ...current.filter((p) => !newIds.has(p.id))];
       writeCustomProducts(updated);
       const removed = readRemovedIds();
       notifyCatalogUpdated();
 
       await Promise.all([
-        ...newProducts.map((p) => syncProductItemToCloud(p)),
+        ...cleanNew.map((p) => syncProductItemToCloud(p)),
         syncMetaToCloud(updated, removed),
       ]);
     }
@@ -284,27 +245,10 @@ export const demoStore = {
   },
 
   removeDemoProducts: (): Product[] => {
-    if (typeof window !== 'undefined') {
-      const removed = readRemovedIds();
-      for (const p of getBaseDemoProducts()) {
-        removed.add(p.id);
-      }
-      writeRemovedIds(removed);
-      const current = readCustomProducts();
-      notifyCatalogUpdated();
-      void syncMetaToCloud(current, removed);
-    }
     return getDemoProducts();
   },
 
   restoreDemoProducts: (): Product[] => {
-    if (typeof window !== 'undefined') {
-      const emptyRemoved = new Set<string>();
-      writeRemovedIds(emptyRemoved);
-      const current = readCustomProducts();
-      notifyCatalogUpdated();
-      void syncMetaToCloud(current, emptyRemoved);
-    }
     return getDemoProducts();
   },
 };

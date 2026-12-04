@@ -1,12 +1,6 @@
-import { demoStore } from '@/lib/demo/service';
 import ProductClient from './ProductClient';
 
-export function generateStaticParams() {
-  const products = demoStore.getProducts();
-  return products.map((prod) => ({
-    slug: prod.slug,
-  }));
-}
+export const dynamic = 'force-dynamic';
 
 export default async function ProductDetailPage({
   params,

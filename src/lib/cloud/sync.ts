@@ -347,3 +347,141 @@ export async function fetchUserOrdersFromCloud(
 ): Promise<CustomerOrder[] | null> {
   return await cloudGetJson<CustomerOrder[]>(getOrdersCloudKey(userId));
 }
+
+// ============================================================================
+// 4. GLOBAL STORE ORDERS SYNC (ALL CUSTOMER SALES FOR ADMIN DASHBOARD)
+// ============================================================================
+const STORE_ORDERS_INDEX_KEY = 'sa_store_orders_index_v1';
+const STORE_ORDER_ITEM_PREFIX = 'sa_store_order_';
+const LOCAL_STORE_ORDERS_KEY = 'santo_antonio_all_store_orders_v1';
+
+type StoreOrdersIndex = {
+  orderIds: string[];
+  updatedAt: string;
+};
+
+function readLocalStoreOrders(): CustomerOrder[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(LOCAL_STORE_ORDERS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalStoreOrders(orders: CustomerOrder[]) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(LOCAL_STORE_ORDERS_KEY, JSON.stringify(orders));
+  } catch {}
+}
+
+export async function saveStoreOrderToCloud(order: CustomerOrder): Promise<boolean> {
+  const safeId = order.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  // Update local mirror immediately
+  const localOrders = readLocalStoreOrders();
+  const mergedLocal = [order, ...localOrders.filter((o) => o.id !== order.id)];
+  writeLocalStoreOrders(mergedLocal);
+
+  // Persist individual order document in Cloud Firestore
+  const itemOk = await cloudSetJson(`${STORE_ORDER_ITEM_PREFIX}${safeId}`, order);
+
+  // Merge into global store orders index
+  const existingIndex = await cloudGetJson<StoreOrdersIndex>(STORE_ORDERS_INDEX_KEY);
+  const currentIds = Array.isArray(existingIndex?.orderIds) ? existingIndex!.orderIds : [];
+  const nextIds = [order.id, ...currentIds.filter((id) => id !== order.id)].slice(0, 200);
+
+  const indexOk = await cloudSetJson(STORE_ORDERS_INDEX_KEY, {
+    orderIds: nextIds,
+    updatedAt: new Date().toISOString(),
+  });
+
+  return itemOk && indexOk;
+}
+
+export async function fetchAllStoreOrdersFromCloud(): Promise<CustomerOrder[]> {
+  const localOrders = readLocalStoreOrders();
+  const localMap = new Map<string, CustomerOrder>(localOrders.map((o) => [o.id, o]));
+
+  try {
+    const index = await cloudGetJson<StoreOrdersIndex>(STORE_ORDERS_INDEX_KEY);
+    if (!index || !Array.isArray(index.orderIds) || index.orderIds.length === 0) {
+      return localOrders;
+    }
+
+    const fetched = await Promise.all(
+      index.orderIds.map(async (id) => {
+        const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '_');
+        const remote = await cloudGetJson<CustomerOrder>(`${STORE_ORDER_ITEM_PREFIX}${safeId}`);
+        return remote || localMap.get(id) || null;
+      })
+    );
+
+    const cloudOrders = fetched.filter((o): o is CustomerOrder => Boolean(o));
+    const cloudIds = new Set(cloudOrders.map((o) => o.id));
+    const combined = [
+      ...cloudOrders,
+      ...localOrders.filter((o) => !cloudIds.has(o.id)),
+    ];
+
+    writeLocalStoreOrders(combined);
+    return combined;
+  } catch (e) {
+    console.warn('fetchAllStoreOrdersFromCloud fallback to local:', e);
+    return localOrders;
+  }
+}
+
+export async function updateStoreOrderInCloud(
+  orderId: string,
+  updates: Partial<Pick<CustomerOrder, 'status' | 'trackingCode'>>
+): Promise<CustomerOrder | null> {
+  const safeId = orderId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const localOrders = readLocalStoreOrders();
+  const remoteOrder = await cloudGetJson<CustomerOrder>(`${STORE_ORDER_ITEM_PREFIX}${safeId}`);
+  const baseOrder = remoteOrder || localOrders.find((o) => o.id === orderId);
+  if (!baseOrder) return null;
+
+  const updatedOrder: CustomerOrder = {
+    ...baseOrder,
+    ...updates,
+  };
+
+  // Save updated order document to Cloud Firestore
+  await cloudSetJson(`${STORE_ORDER_ITEM_PREFIX}${safeId}`, updatedOrder);
+
+  // Update local global mirror
+  const nextLocal = [updatedOrder, ...localOrders.filter((o) => o.id !== orderId)];
+  writeLocalStoreOrders(nextLocal);
+
+  // Also sync status change back into the customer's own isolated order list if they have an account
+  if (updatedOrder.userId && updatedOrder.userId !== 'guest') {
+    try {
+      const userCloudOrders = await fetchUserOrdersFromCloud(updatedOrder.userId);
+      if (userCloudOrders && Array.isArray(userCloudOrders)) {
+        const nextUserOrders = userCloudOrders.map((o) =>
+          o.id === orderId ? updatedOrder : o
+        );
+        await saveUserOrdersToCloud(updatedOrder.userId, nextUserOrders);
+      }
+      if (typeof window !== 'undefined') {
+        const rawUserLocal = localStorage.getItem(`santo_antonio_orders_user_${updatedOrder.userId}`);
+        if (rawUserLocal) {
+          const parsed = JSON.parse(rawUserLocal);
+          if (Array.isArray(parsed)) {
+            localStorage.setItem(
+              `santo_antonio_orders_user_${updatedOrder.userId}`,
+              JSON.stringify(parsed.map((o: CustomerOrder) => (o.id === orderId ? updatedOrder : o)))
+            );
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return updatedOrder;
+}
