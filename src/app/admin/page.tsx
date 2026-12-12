@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { demoStore, CATALOG_UPDATED_EVENT } from '@/lib/demo/service';
+import { demoStore, CATALOG_UPDATED_EVENT, isProductPublished } from '@/lib/demo/service';
 import { Product, Category } from '@/types';
 import { useAuth, CustomerOrder } from '@/context/AuthContext';
 import {
@@ -174,9 +174,19 @@ export default function AdminPage() {
   const [trackingDrafts, setTrackingDrafts] = useState<Record<string, string>>({});
   const [copiedAddrId, setCopiedAddrId] = useState<string | null>(null);
 
-  // Filtro e busca de produtos no Admin
+  // Filtro, paginação e edição inline rápida de produtos no Admin (para as 415 fotos)
   const [adminSearch, setAdminSearch] = useState('');
   const [adminCategoryFilter, setAdminCategoryFilter] = useState('all');
+  const [productStatusFilter, setProductStatusFilter] = useState<'all' | 'pending' | 'published'>('all');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [inlineDrafts, setInlineDrafts] = useState<
+    Record<string, { name: string; price: string; category_slug: string; stock: string }>
+  >({});
+  const [savingInlineId, setSavingInlineId] = useState<string | null>(null);
+  const [savingAllInline, setSavingAllInline] = useState(false);
+  const [savedRowFlash, setSavedRowFlash] = useState<Record<string, boolean>>({});
+  const [zoomPhoto, setZoomPhoto] = useState<{ src: string; label: string } | null>(null);
+  const PRODUCTS_PER_PAGE = 24;
 
   // Formulário de Cadastro / Edição de Produto
   const [showProductModal, setShowProductModal] = useState(false);
@@ -236,10 +246,10 @@ export default function AdminPage() {
   };
 
   useEffect(() => {
-    setProductsList(demoStore.getProducts());
+    setProductsList(demoStore.getAllAdminProducts());
 
     const handleCatalogUpdate = () => {
-      setProductsList(demoStore.getProducts());
+      setProductsList(demoStore.getAllAdminProducts());
     };
     window.addEventListener(CATALOG_UPDATED_EVENT, handleCatalogUpdate);
 
@@ -247,7 +257,7 @@ export default function AdminPage() {
     setSyncingCloud(true);
     demoStore
       .syncFromCloud()
-      .then((list) => setProductsList(list))
+      .then(() => setProductsList(demoStore.getAllAdminProducts()))
       .finally(() => setSyncingCloud(false));
 
     try {
@@ -490,7 +500,12 @@ export default function AdminPage() {
     }
 
     const cleanImg = prodImageUrl.trim();
-    if (cleanImg && !/^https:\/\//i.test(cleanImg) && !/^data:image\//i.test(cleanImg)) {
+    if (
+      cleanImg &&
+      !/^https:\/\//i.test(cleanImg) &&
+      !/^data:image\//i.test(cleanImg) &&
+      !/^\//.test(cleanImg)
+    ) {
       setFormError(
         'Envie uma foto do seu computador/celular ou informe um link começando com https://'
       );
@@ -626,11 +641,121 @@ export default function AdminPage() {
 
   const handleManualCloudSync = async () => {
     setSyncingCloud(true);
-    const updated = await demoStore.syncFromCloud();
-    setProductsList(updated);
+    await demoStore.syncFromCloud();
+    setProductsList(demoStore.getAllAdminProducts());
     setSyncingCloud(false);
     setFormFeedback('Catálogo sincronizado com a nuvem Firebase!');
     setTimeout(() => setFormFeedback(null), 3500);
+  };
+
+  const getRowDraft = (p: Product) => {
+    const existing = inlineDrafts[p.id];
+    if (existing) return existing;
+    return {
+      name: p.name || '',
+      price: p.price > 0 ? String(p.price).replace('.', ',') : '',
+      category_slug: p.category_slug || 'imagens-sacras',
+      stock: String(p.stock ?? 10),
+    };
+  };
+
+  const updateRowDraft = (
+    p: Product,
+    field: 'name' | 'price' | 'category_slug' | 'stock',
+    value: string
+  ) => {
+    const base = getRowDraft(p);
+    setInlineDrafts((prev) => ({
+      ...prev,
+      [p.id]: {
+        ...base,
+        [field]: value,
+      },
+    }));
+  };
+
+  const buildUpdatedFromDraft = (p: Product): Product => {
+    const d = getRowDraft(p);
+    const cleanName = d.name.trim();
+    const parsedPrice = parseFloat(d.price.replace('R$', '').replace(',', '.').trim());
+    const safePrice = !Number.isNaN(parsedPrice) && parsedPrice > 0 ? parsedPrice : 0;
+    const safeStock = Math.max(0, parseInt(d.stock, 10) || 10);
+
+    const slugFromName = cleanName
+      ? `${cleanName
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/(^-|-$)/g, '')}-${(p.photo_code || p.id.slice(-4)).toLowerCase()}`
+      : p.slug;
+
+    return {
+      ...p,
+      name: cleanName,
+      slug: slugFromName,
+      price: safePrice,
+      category_slug: d.category_slug || p.category_slug || 'imagens-sacras',
+      stock: safeStock,
+      description:
+        p.description ||
+        (cleanName ? `${cleanName} — artigo religioso oficial da loja Santo Antônio.` : ''),
+      short_description: p.short_description || cleanName,
+      is_demo: false,
+      is_draft: !(cleanName.length > 0 && safePrice > 0),
+    };
+  };
+
+  const handleSaveInlineRow = async (p: Product) => {
+    const updatedProduct = buildUpdatedFromDraft(p);
+    setSavingInlineId(p.id);
+    const allUpdated = await demoStore.saveProduct(updatedProduct);
+    setProductsList(allUpdated);
+    setInlineDrafts((prev) => {
+      const next = { ...prev };
+      delete next[p.id];
+      return next;
+    });
+    setSavingInlineId(null);
+    setSavedRowFlash((prev) => ({ ...prev, [p.id]: true }));
+    setTimeout(() => {
+      setSavedRowFlash((prev) => {
+        const next = { ...prev };
+        delete next[p.id];
+        return next;
+      });
+    }, 2500);
+    setFormFeedback(
+      isProductPublished(updatedProduct)
+        ? `Produto "${updatedProduct.name}" salvo e PUBLICADO na loja (R$ ${updatedProduct.price
+            .toFixed(2)
+            .replace('.', ',')})!`
+        : 'Rascunho salvo na nuvem! Preencha Nome e Preço maior que zero para publicar na loja.'
+    );
+    setTimeout(() => setFormFeedback(null), 4000);
+  };
+
+  const dirtyDraftIds = Object.keys(inlineDrafts);
+
+  const handleSaveAllInline = async () => {
+    if (dirtyDraftIds.length === 0) return;
+    setSavingAllInline(true);
+    const toSave: Product[] = [];
+    for (const id of dirtyDraftIds) {
+      const prod = productsList.find((p) => p.id === id);
+      if (prod) {
+        toSave.push(buildUpdatedFromDraft(prod));
+      }
+    }
+    const allUpdated = await demoStore.saveManyProducts(toSave);
+    setProductsList(allUpdated);
+    setInlineDrafts({});
+    setSavingAllInline(false);
+    const pubCount = toSave.filter(isProductPublished).length;
+    setFormFeedback(
+      `${toSave.length} produto(s) salvo(s) na nuvem com sucesso (${pubCount} publicado(s) na loja)!`
+    );
+    setTimeout(() => setFormFeedback(null), 5000);
   };
 
   const handleDeleteProduct = (id: string) => {
@@ -798,16 +923,31 @@ export default function AdminPage() {
     return true;
   });
 
+  const publishedProductsCount = productsList.filter(isProductPublished).length;
+  const pendingProductsCount = productsList.length - publishedProductsCount;
+
   const filteredAdminProducts = productsList.filter((p) => {
+    const published = isProductPublished(p);
+    if (productStatusFilter === 'pending' && published) return false;
+    if (productStatusFilter === 'published' && !published) return false;
+
     const matchesCat =
       adminCategoryFilter === 'all' || p.category_slug === adminCategoryFilter;
     const matchesQuery =
       !adminSearch.trim() ||
-      p.name.toLowerCase().includes(adminSearch.toLowerCase()) ||
+      (p.name || '').toLowerCase().includes(adminSearch.toLowerCase()) ||
+      (p.photo_code || '').toLowerCase().includes(adminSearch.toLowerCase()) ||
       (p.category_slug || '').toLowerCase().includes(adminSearch.toLowerCase()) ||
       (p.material || '').toLowerCase().includes(adminSearch.toLowerCase());
     return matchesCat && matchesQuery;
   });
+
+  const totalPages = Math.max(1, Math.ceil(filteredAdminProducts.length / PRODUCTS_PER_PAGE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedProducts = filteredAdminProducts.slice(
+    (safePage - 1) * PRODUCTS_PER_PAGE,
+    safePage * PRODUCTS_PER_PAGE
+  );
 
   const inputClass =
     'w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl p-2.5 text-xs focus:outline-hidden focus:border-[#6B4226]';
@@ -1309,11 +1449,13 @@ export default function AdminPage() {
           <div className="glass-card p-5 sm:p-6 rounded-2xl border border-[#8B5E3C]/25 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="space-y-1">
               <h2 className="font-serif font-bold text-lg sm:text-xl text-[#3E2415]">
-                Produtos Oficiais da Loja ({productsList.length} cadastrados)
+                Fotos e Produtos da Loja ({productsList.length} fotos • {publishedProductsCount} publicados)
               </h2>
               <p className="text-xs text-[#5C3824]">
-                Adicione produtos com <strong>foto, título e preço</strong>. Tudo fica salvo na
-                nuvem e aparece imediatamente no site para os clientes comprarem.
+                Todas as <strong>fotos prontas de estúdio</strong> já estão carregadas abaixo sem
+                nome e sem preço. Digite o <strong>Nome</strong> e o <strong>Preço (R$)</strong>{' '}
+                diretamente em cada item e clique em <strong>Salvar Produto</strong> para publicar
+                na hora na loja (clique na foto para ampliar!).
               </p>
             </div>
 
@@ -1681,146 +1823,390 @@ export default function AdminPage() {
             </form>
           )}
 
-          {/* Barra de Busca de Produtos */}
-          <div className="glass-card p-4 rounded-2xl border border-[#8B5E3C]/25 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="relative w-full sm:w-80">
-              <input
-                type="text"
-                placeholder="Buscar produto cadastrado..."
-                value={adminSearch}
-                onChange={(e) => setAdminSearch(e.target.value)}
-                className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl py-2 pl-3.5 pr-9 text-xs focus:outline-hidden focus:border-[#6B4226]"
-              />
-              <Search className="w-4 h-4 text-[#6B4226] absolute right-3 top-2.5" />
+          {/* Barra de Progresso + Filtros + Busca de Produtos */}
+          <div className="glass-card p-5 rounded-2xl border border-[#8B5E3C]/25 space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {[
+                  { id: 'all', label: `📦 Todas as Fotos (${productsList.length})` },
+                  { id: 'pending', label: `📝 Sem Nome / Preço (${pendingProductsCount})` },
+                  { id: 'published', label: `✅ Publicados na Loja (${publishedProductsCount})` },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setProductStatusFilter(f.id as typeof productStatusFilter);
+                      setCurrentPage(1);
+                    }}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                      productStatusFilter === f.id
+                        ? 'bg-[#6B4226] text-[#FAF4EB] shadow-xs'
+                        : 'bg-[#FAF4EB] text-[#3E2415] border border-[#8B5E3C]/25 hover:bg-[#EFE2D0]'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {dirtyDraftIds.length > 0 && (
+                <button
+                  type="button"
+                  disabled={savingAllInline}
+                  onClick={handleSaveAllInline}
+                  className="bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold px-5 py-2.5 rounded-xl flex items-center gap-2 shadow-md transition cursor-pointer animate-pulse"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {savingAllInline
+                    ? 'Salvando alterações...'
+                    : `Salvar Todas as ${dirtyDraftIds.length} Alterações na Nuvem`}
+                </button>
+              )}
             </div>
 
-            <select
-              value={adminCategoryFilter}
-              onChange={(e) => setAdminCategoryFilter(e.target.value)}
-              className="w-full sm:w-64 bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] rounded-xl py-2 px-3 text-xs font-bold focus:outline-hidden"
-            >
-              <option value="all">Todas as Categorias ({productsList.length})</option>
-              {categoriesList.map((c) => (
-                <option key={c.slug} value={c.slug}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-2 border-t border-[#8B5E3C]/15">
+              <div className="relative w-full sm:w-80">
+                <input
+                  type="text"
+                  placeholder="Buscar por nome ou código da foto (ex: DSC08587)..."
+                  value={adminSearch}
+                  onChange={(e) => {
+                    setAdminSearch(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="w-full bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#2C1A10] rounded-xl py-2 pl-3.5 pr-9 text-xs focus:outline-hidden focus:border-[#6B4226]"
+                />
+                <Search className="w-4 h-4 text-[#6B4226] absolute right-3 top-2.5" />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                <select
+                  value={adminCategoryFilter}
+                  onChange={(e) => {
+                    setAdminCategoryFilter(e.target.value);
+                    setCurrentPage(1);
+                  }}
+                  className="w-full sm:w-56 bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] rounded-xl py-2 px-3 text-xs font-bold focus:outline-hidden"
+                >
+                  <option value="all">Todas as Categorias ({productsList.length})</option>
+                  {categoriesList.map((c) => (
+                    <option key={c.slug} value={c.slug}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+
+                {totalPages > 1 && (
+                  <div className="flex items-center gap-1.5 text-xs">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                      className="px-3 py-2 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] font-bold disabled:opacity-40 hover:bg-[#EFE2D0] cursor-pointer"
+                    >
+                      Anterior
+                    </button>
+                    <span className="px-2 font-bold text-[#3E2415]">
+                      {safePage} / {totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                      className="px-3 py-2 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] font-bold disabled:opacity-40 hover:bg-[#EFE2D0] cursor-pointer"
+                    >
+                      Próxima
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
-          {/* Lista / Tabela de Produtos Cadastrados */}
+          {/* Lista com Editor Rápido Inline (Foto clicável + Nome + Preço + Categoria + Salvar) */}
           {filteredAdminProducts.length === 0 ? (
             <div className="glass-card rounded-3xl p-12 text-center border border-[#8B5E3C]/25 space-y-4">
               <Package className="w-10 h-10 text-[#6B4226]/70 mx-auto" />
               <h3 className="font-serif font-bold text-xl text-[#3E2415]">
-                Nenhum produto cadastrado ainda
+                Nenhum produto neste filtro
               </h3>
               <p className="text-xs text-[#5C3824] max-w-md mx-auto">
-                Todos os produtos de exemplo foram removidos. Clique no botão abaixo para adicionar
-                o primeiro produto real da sua loja com foto, título e preço.
+                Altere o filtro acima para ver todas as fotos carregadas ou adicione um novo produto.
               </p>
-              <button
-                type="button"
-                onClick={openNewProductForm}
-                className="inline-flex items-center gap-2 bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB] px-6 py-3 rounded-xl text-xs font-extrabold uppercase tracking-wider cursor-pointer shadow-md"
-              >
-                <Plus className="w-4 h-4" /> Adicionar Primeiro Produto
-              </button>
             </div>
           ) : (
-            <div className="glass-card rounded-2xl border border-[#8B5E3C]/25 overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs text-stone-700">
-                  <thead className="bg-[#EFE2D0] uppercase font-bold text-[#3E2415] border-b border-[#8B5E3C]/25">
-                    <tr>
-                      <th className="p-4">Foto</th>
-                      <th className="p-4">Título do Produto</th>
-                      <th className="p-4">Categoria</th>
-                      <th className="p-4">Preço</th>
-                      <th className="p-4">Estoque</th>
-                      <th className="p-4 text-right">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#8B5E3C]/15">
-                    {filteredAdminProducts.map((p) => (
-                      <tr key={p.id} className="hover:bg-[#FAF4EB]/80">
-                        <td className="p-3">
-                          <div className="w-12 h-12 rounded-xl bg-[#EFE2D0] border border-[#8B5E3C]/35 overflow-hidden flex items-center justify-center shrink-0">
-                            {p.images && p.images.length > 0 ? (
-                              <img
-                                src={p.images[0]}
-                                alt={p.name}
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => openEditProductForm(p)}
-                                className="text-[9px] font-bold text-[#6B4226] text-center leading-tight px-1 hover:underline cursor-pointer"
-                              >
-                                + Foto
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                        <td className="p-4">
-                          <div className="font-bold text-[#2C1A10]">{p.name}</div>
-                          {p.material && (
-                            <span className="text-[11px] text-[#5C3824] block">{p.material}</span>
-                          )}
-                        </td>
-                        <td className="p-4 text-[#5C3824]">{p.category_slug}</td>
-                        <td className="p-4">
-                          {p.promo_price && p.promo_price < p.price ? (
-                            <div>
-                              <span className="text-[10px] text-stone-400 line-through block">
-                                R$ {p.price.toFixed(2).replace('.', ',')}
-                              </span>
-                              <strong className="text-[#6B4226] font-extrabold">
-                                R$ {p.promo_price.toFixed(2).replace('.', ',')}
-                              </strong>
-                            </div>
-                          ) : (
-                            <strong className="text-[#3E2415] font-bold">
-                              R$ {p.price.toFixed(2).replace('.', ',')}
-                            </strong>
-                          )}
-                        </td>
-                        <td className="p-4">
-                          <span className="px-2.5 py-0.5 rounded-full font-bold bg-[#EFE2D0] text-[#3E2415] border border-[#6B4226]/30">
-                            {p.stock} un.
+            <div className="space-y-3">
+              {paginatedProducts.map((p) => {
+                const draft = getRowDraft(p);
+                const isDirty = Boolean(inlineDrafts[p.id]);
+                const published = isProductPublished(p);
+                const isSavingThis = savingInlineId === p.id;
+                const justSaved = Boolean(savedRowFlash[p.id]);
+
+                return (
+                  <div
+                    key={p.id}
+                    className={`glass-card rounded-2xl p-4 border-2 transition flex flex-col lg:flex-row lg:items-center gap-4 ${
+                      isDirty
+                        ? 'border-[#6B4226] bg-[#FAF4EB]'
+                        : published
+                        ? 'border-emerald-500/40'
+                        : 'border-[#8B5E3C]/25'
+                    }`}
+                  >
+                    {/* Foto Grande Clicável para Ampliar */}
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          p.images?.[0] &&
+                          setZoomPhoto({
+                            src: p.images[0],
+                            label: draft.name || p.photo_code || 'Foto do Produto',
+                          })
+                        }
+                        className="relative w-24 h-24 rounded-2xl bg-[#EFE2D0] border-2 border-[#8B5E3C]/35 overflow-hidden flex items-center justify-center shrink-0 group cursor-zoom-in shadow-xs"
+                        title="Clique para ampliar a foto e ver detalhes"
+                      >
+                        {p.images && p.images.length > 0 ? (
+                          <img
+                            src={p.images[0]}
+                            alt={draft.name || 'Foto do produto'}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition"
+                          />
+                        ) : (
+                          <span className="text-[10px] font-bold text-[#6B4226]">Sem Foto</span>
+                        )}
+                      </button>
+
+                      <div className="lg:hidden space-y-1">
+                        <span
+                          className={`inline-block text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border ${
+                            published
+                              ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
+                              : 'bg-amber-100 border-amber-400 text-amber-900'
+                          }`}
+                        >
+                          {published ? '✅ Publicado na Loja' : '📝 Aguardando Nome/Preço'}
+                        </span>
+                        {p.photo_code && (
+                          <span className="block text-[10px] font-mono text-[#5C3824]">
+                            Foto: {p.photo_code}
                           </span>
-                        </td>
-                        <td className="p-4 text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => openEditProductForm(p)}
-                              className="px-3 py-1.5 rounded-lg bg-[#EFE2D0] hover:bg-[#6B4226] text-[#3E2415] hover:text-white font-bold text-[11px] inline-flex items-center gap-1 transition cursor-pointer"
-                            >
-                              <Pencil className="w-3.5 h-3.5" /> Editar / Foto
-                            </button>
-                            <Link
-                              href={`/produto/${p.slug}`}
-                              className="p-1.5 rounded-lg text-[#5C3824] hover:text-[#3E2415] hover:bg-[#EFE2D0] transition"
-                              title="Ver página do produto"
-                            >
-                              <ExternalLink className="w-4 h-4" />
-                            </Link>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteProduct(p.id)}
-                              className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 transition cursor-pointer"
-                              title="Excluir produto"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Campos de Edição Direta: Nome, Preço, Categoria e Estoque */}
+                    <div className="flex-1 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                      <div className="sm:col-span-5">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] font-bold text-[#3E2415]">
+                            Nome / Título do Produto
+                          </label>
+                          <span
+                            className={`hidden lg:inline-block text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${
+                              published
+                                ? 'bg-emerald-100 border-emerald-400 text-emerald-900'
+                                : 'bg-amber-100 border-amber-400 text-amber-900'
+                            }`}
+                          >
+                            {published ? '✅ Na Loja' : '📝 Sem Nome/Preço'}
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="Digite o nome deste produto..."
+                          value={draft.name}
+                          onChange={(e) => updateRowDraft(p, 'name', e.target.value)}
+                          className="w-full bg-white border border-[#8B5E3C]/35 text-[#2C1A10] rounded-xl px-3 py-2.5 text-xs font-semibold focus:outline-hidden focus:border-[#6B4226]"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-bold text-[#3E2415] mb-1">
+                          Preço (R$)
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          placeholder="Ex: 89,90"
+                          value={draft.price}
+                          onChange={(e) => updateRowDraft(p, 'price', e.target.value)}
+                          className="w-full bg-white border border-[#8B5E3C]/35 text-[#2C1A10] rounded-xl px-3 py-2.5 text-xs font-mono font-bold focus:outline-hidden focus:border-[#6B4226]"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <label className="block text-[11px] font-bold text-[#3E2415] mb-1">
+                          Categoria
+                        </label>
+                        <select
+                          value={draft.category_slug}
+                          onChange={(e) => updateRowDraft(p, 'category_slug', e.target.value)}
+                          className="w-full bg-white border border-[#8B5E3C]/35 text-[#3E2415] rounded-xl px-2.5 py-2.5 text-xs font-semibold focus:outline-hidden focus:border-[#6B4226]"
+                        >
+                          {categoriesList.map((c) => (
+                            <option key={c.slug} value={c.slug}>
+                              {c.parent_id ? `↳ ${c.name}` : `✦ ${c.name}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="block text-[11px] font-bold text-[#3E2415] mb-1">
+                          Estoque
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={draft.stock}
+                          onChange={(e) => updateRowDraft(p, 'stock', e.target.value)}
+                          className="w-full bg-white border border-[#8B5E3C]/35 text-[#2C1A10] rounded-xl px-3 py-2.5 text-xs font-bold focus:outline-hidden focus:border-[#6B4226]"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Botões de Ação da Linha */}
+                    <div className="flex flex-wrap lg:flex-col items-center lg:items-stretch justify-end gap-2 shrink-0 lg:w-36">
+                      <button
+                        type="button"
+                        disabled={isSavingThis}
+                        onClick={() => handleSaveInlineRow(p)}
+                        className={`flex-1 lg:flex-none px-4 py-2.5 rounded-xl text-xs font-extrabold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-xs ${
+                          justSaved
+                            ? 'bg-emerald-700 text-white'
+                            : isDirty
+                            ? 'bg-[#6B4226] hover:bg-[#3E2415] text-[#FAF4EB]'
+                            : 'bg-[#EFE2D0] hover:bg-[#6B4226] text-[#3E2415] hover:text-white border border-[#6B4226]/35'
+                        }`}
+                      >
+                        {isSavingThis ? (
+                          'Salvando...'
+                        ) : justSaved ? (
+                          <>
+                            <Check className="w-4 h-4" /> Salvo!
+                          </>
+                        ) : (
+                          'Salvar Produto'
+                        )}
+                      </button>
+
+                      <div className="flex items-center justify-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => openEditProductForm(p)}
+                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#FAF4EB] hover:bg-[#EFE2D0] text-[#3E2415] border border-[#8B5E3C]/25 font-bold text-[11px] inline-flex items-center justify-center gap-1 transition cursor-pointer"
+                          title="Editar descrição, tamanhos, oferta ou trocar foto"
+                        >
+                          <Pencil className="w-3 h-3" /> Detalhes
+                        </button>
+                        {published && (
+                          <Link
+                            href={`/produto/${p.slug}`}
+                            className="p-1.5 rounded-lg text-[#5C3824] hover:text-[#3E2415] hover:bg-[#EFE2D0] border border-[#8B5E3C]/20 transition"
+                            title="Ver produto na loja"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </Link>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProduct(p.id)}
+                          className="p-1.5 rounded-lg text-stone-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition cursor-pointer"
+                          title="Excluir foto/produto"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Paginação Inferior + Salvar Todos */}
+              <div className="glass-card p-4 rounded-2xl border border-[#8B5E3C]/25 flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs text-[#5C3824] font-semibold">
+                  Mostrando {(safePage - 1) * PRODUCTS_PER_PAGE + 1}–
+                  {Math.min(safePage * PRODUCTS_PER_PAGE, filteredAdminProducts.length)} de{' '}
+                  <strong>{filteredAdminProducts.length}</strong> fotos
+                </span>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {dirtyDraftIds.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={savingAllInline}
+                      onClick={handleSaveAllInline}
+                      className="bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold px-4 py-2 rounded-xl flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      Salvar {dirtyDraftIds.length} Alterações
+                    </button>
+                  )}
+
+                  {totalPages > 1 && (
+                    <div className="flex items-center gap-1.5 text-xs">
+                      <button
+                        type="button"
+                        disabled={safePage <= 1}
+                        onClick={() => {
+                          setCurrentPage((p) => Math.max(1, p - 1));
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] font-bold disabled:opacity-40 hover:bg-[#EFE2D0] cursor-pointer"
+                      >
+                        ← Anterior
+                      </button>
+                      <span className="px-2.5 font-bold text-[#3E2415]">
+                        Página {safePage} de {totalPages}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={safePage >= totalPages}
+                        onClick={() => {
+                          setCurrentPage((p) => Math.min(totalPages, p + 1));
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-[#FAF4EB] border border-[#8B5E3C]/30 text-[#3E2415] font-bold disabled:opacity-40 hover:bg-[#EFE2D0] cursor-pointer"
+                      >
+                        Próxima →
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Modal de Zoom na Foto do Produto */}
+          {zoomPhoto && (
+            <div
+              onClick={() => setZoomPhoto(null)}
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 cursor-zoom-out"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="relative max-w-xl w-full bg-[#FAF4EB] rounded-3xl p-4 border-2 border-[#6B4226] shadow-2xl space-y-3"
+              >
+                <div className="flex items-center justify-between px-2">
+                  <span className="text-xs font-bold text-[#3E2415]">{zoomPhoto.label}</span>
+                  <button
+                    type="button"
+                    onClick={() => setZoomPhoto(null)}
+                    className="p-1.5 rounded-full bg-[#EFE2D0] text-[#3E2415] hover:bg-[#6B4226] hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <img
+                  src={zoomPhoto.src}
+                  alt={zoomPhoto.label}
+                  className="w-full aspect-square object-contain rounded-2xl bg-[#FAF4EB]"
+                />
               </div>
             </div>
           )}
@@ -1854,12 +2240,12 @@ export default function AdminPage() {
             </div>
 
             <div className="glass-card p-6 rounded-2xl border border-[#8B5E3C]/25">
-              <span className="text-xs text-[#5C3824] font-medium">Produtos na Loja</span>
+              <span className="text-xs text-[#5C3824] font-medium">Produtos Publicados na Loja</span>
               <div className="text-3xl font-extrabold text-[#3E2415] mt-1">
-                {productsList.length}
+                {publishedProductsCount}
               </div>
               <span className="text-[11px] text-[#6B4226] font-bold mt-2 block">
-                Sincronizados na nuvem
+                {pendingProductsCount} fotos aguardando nome/preço
               </span>
             </div>
 

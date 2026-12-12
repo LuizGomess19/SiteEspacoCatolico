@@ -33,3 +33,6 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
+# processed studio product photos (local export folder)
+/fotos_loja_prontas/
+

@@ -101,11 +101,10 @@ export default function ProductsPage() {
             <div className="flex flex-col gap-1.5 text-xs">
               <button
                 onClick={() => setSelectedCategory('all')}
-                className={`text-left py-2 px-3 rounded-xl font-bold transition flex items-center gap-2 cursor-pointer ${
-                  selectedCategory === 'all'
+                className={`text-left py-2 px-3 rounded-xl font-bold transition flex items-center gap-2 cursor-pointer ${selectedCategory === 'all'
                     ? 'bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white shadow-sm'
                     : 'text-[#3E2415] hover:bg-[#F3E9DC]'
-                }`}
+                  }`}
               >
                 <span>✦</span> Todas as Categorias
               </button>
@@ -113,11 +112,10 @@ export default function ProductsPage() {
                 <button
                   key={c.slug}
                   onClick={() => setSelectedCategory(c.slug)}
-                  className={`text-left py-2 px-3 rounded-xl font-semibold transition flex items-center gap-2 cursor-pointer ${
-                    selectedCategory === c.slug
+                  className={`text-left py-2 px-3 rounded-xl font-semibold transition flex items-center gap-2 cursor-pointer ${selectedCategory === c.slug
                       ? 'bg-gradient-to-r from-[#6B4226] to-[#3E2415] text-white shadow-sm'
                       : 'text-[#3E2415] hover:bg-[#F3E9DC]'
-                  }`}
+                    }`}
                 >
                   <SacredCategoryIcon slug={c.slug} className="w-4 h-4 shrink-0" />
                   <span className="truncate">{c.name}</span>

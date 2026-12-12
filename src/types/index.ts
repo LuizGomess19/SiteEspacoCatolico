@@ -22,6 +22,8 @@ export type Product = {
   is_featured?: boolean;
   is_new?: boolean;
   is_demo?: boolean;
+  is_draft?: boolean;
+  photo_code?: string;
   sales_count?: number;
   rating_avg?: number;
   rating_count?: number;
